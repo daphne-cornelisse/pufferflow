@@ -45,6 +45,8 @@ upload_video() {
     while IFS= read -r header; do headers+=(-H "$header"); done < <(
         jq -r '.data.createRunFiles.uploadHeaders[]?' <<< "$result")
     curl --silent --show-error --fail --retry 3 "${headers[@]}" --upload-file "$file" "$url" >/dev/null
+    jq -nc --arg file "$relative" '{complete:false,failed:false,uploaded:[$file]}' |
+        "${request[@]}" "$endpoint" --data-binary @- >/dev/null
 }
 set +e
 DRIVE_WANDB_STREAM=1 "$binary" "${args[@]}" | (
