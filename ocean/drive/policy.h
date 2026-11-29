@@ -30,7 +30,8 @@ struct DrivePolicy : nn::Module {
     nn::Linear projection{nullptr}, actor{nullptr}, critic{nullptr};
     nn::LSTM lstm{nullptr};
 
-    DrivePolicy() {
+    explicit DrivePolicy(int64_t layers) {
+        TORCH_CHECK(layers >= 1, "policy.num_layers must be positive");
         towers = register_module("towers", nn::ModuleList());
         for (int width : {EGO_FEATURES, ROAD_FEATURES_ONEHOT, PARTNER_FEATURES,
                           PARTNER_FEATURES, PARTNER_FEATURES, PARTNER_FEATURES, PARTNER_FEATURES}) {
@@ -44,7 +45,7 @@ struct DrivePolicy : nn::Module {
             if (p.value().dim() == 2) nn::init::orthogonal_(p.value());
             else if (p.key().find("bias") != std::string::npos) nn::init::zeros_(p.value());
         }
-        lstm = register_module("lstm", nn::LSTM(nn::LSTMOptions(256, 256).batch_first(true)));
+        lstm = register_module("lstm", nn::LSTM(nn::LSTMOptions(256, 256).num_layers(layers).batch_first(true)));
     }
 
     Tensor encode(Tensor obs) {

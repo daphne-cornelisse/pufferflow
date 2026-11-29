@@ -328,9 +328,10 @@ int main(int argc, char **argv) {
         Ini ini{};
         puf_ini_load_env(&ini,"drive",0,nullptr);
         torch::Device device = torch::cuda::is_available() ? torch::kCUDA : torch::kCPU;
-        DrivePolicy policy;
         torch::serialize::InputArchive archive;
         archive.load_from(argv[2],device);
+        torch::Tensor layers;
+        DrivePolicy policy(archive.try_read("num_layers",layers,true) ? layers.item<int64_t>() : 1);
         policy.to(device);
         policy.load(archive);
         policy.eval();
@@ -396,7 +397,7 @@ int main(int argc, char **argv) {
     omp_set_num_threads(threads);
     torch::manual_seed(seed);
     srand(seed);
-    DrivePolicy policy;
+    DrivePolicy policy(puf_ini_get(&ini,"policy","num_layers"));
     policy.to(device);
     double lr = dict_get(cfg,"learning_rate");
     torch::optim::Adam adam(policy.parameters(),torch::optim::AdamOptions(lr));
@@ -509,6 +510,7 @@ int main(int argc, char **argv) {
         if ((epoch+1)%500==0 || steps>=budget) {
             torch::serialize::OutputArchive archive;
             policy.save(archive);
+            archive.write("num_layers",torch::tensor(policy.lstm->options.num_layers()),true);
             archive.save_to((dir/("policy-"+std::to_string(steps)+".pt")).string());
         }
         if (steps<budget && density<176 && density+8<=per_worker && adv<0.05) {
