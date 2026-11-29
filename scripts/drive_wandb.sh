@@ -15,6 +15,7 @@ while (($#)); do
     esac
     shift
 done
+if [[ -n ${DRIVE_SWEEP_CONFIG:-} && -n ${WANDB_RUN_GROUP:-} ]]; then group=$WANDB_RUN_GROUP; fi
 base=${WANDB_BASE_URL:-https://api.wandb.ai}
 run=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 request=(curl --silent --show-error --fail-with-body --retry 3 --netrc-optional -H 'Content-Type: application/json')
@@ -27,7 +28,7 @@ if [[ -n ${WANDB_API_KEY:-} ]]; then
 fi
 # Keep swept values queryable on each W&B trial.
 config=$(printf '%s\n' "${args[@]}" | jq -Rsc '
-    split("\n") | map(select(test("^--(train|env)\\.[^=]+=")) |
+    split("\n") | map(select(test("^--((train|env|vec)\\.[^=]+|sweep\\.(metric|goal))=")) |
     capture("^--(?<key>[^=]+)=(?<val>.*)$") |
     {key:.key,value:{value:(.val | tonumber? // .)}}) | from_entries')
 mutation='mutation Upsert($config:JSONString,$name:String!,$model:String!,$entity:String,$group:String,$display:String,$tags:[String!]){upsertBucket(input:{config:$config,name:$name,modelName:$model,entityName:$entity,groupName:$group,displayName:$display,tags:$tags}){bucket{project{name entity{name}}}}}'

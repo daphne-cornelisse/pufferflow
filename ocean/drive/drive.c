@@ -61,7 +61,7 @@ static void publish(Env *env) {
     Drive *s = env->sim;
     for (int i = 0; i < env->num_agents; i++) {
         Agent *a = env->agents + i;
-        memcpy(a->observations, s->observations + i * OBS_SIZE, OBS_SIZE * sizeof(float));
+        if (!env->external_observations) memcpy(a->observations, s->observations + i * OBS_SIZE, OBS_SIZE * sizeof(float));
         *a->rewards = s->rewards[i];
         *a->terminals = s->terminals[i];
     }
@@ -86,6 +86,7 @@ void puf_step(Env *env) {
 }
 
 void puf_close(Env *env) {
+    if (env->external_observations) env->sim->observations = NULL;
     free_allocated(env->sim);
     free(env->sim->map_name);
     free(env->sim);
@@ -115,4 +116,11 @@ void drive_record_frame(Env *env, const char *path) {
     env->sim->render_mode = RENDER_HEADLESS;
     env->sim->record_path = path;
     c_render(env->sim, VIEW_MODE_FOLLOW_AGENT, 1);
+}
+
+
+void drive_bind_observations(Env *env, float *observations) {
+    if (!env->external_observations) free(env->sim->observations);
+    env->sim->observations = observations;
+    env->external_observations = 1;
 }

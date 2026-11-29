@@ -139,7 +139,7 @@ SRC_FILE=""
 
 if [ "$ENV" = drive ]; then
     mkdir -p build
-    ${CC:-cc} -std=gnu11 -O3 -I. -Isrc "${INCLUDES[@]}" -c ocean/drive/drive.c -o build/drive_sim.o
+    ${CC:-cc} -std=gnu11 -O3 -fno-math-errno -I. -Isrc "${INCLUDES[@]}" -c ocean/drive/drive.c -o build/drive_sim.o
     EXTRA_SRC=build/drive_sim.o
     if [ "${MODE:-native}" = native ]; then
         : "${LIBTORCH:?Set LIBTORCH to the LibTorch distribution directory}"
@@ -151,7 +151,7 @@ if [ "$ENV" = drive ]; then
             CUDART=$(ldd "$LIBTORCH/lib/libtorch_cuda.so" | awk '/libcudart.so/ {print $3; exit}')
             nvcc -std=c++17 -O3 -arch="${NVCC_ARCH:-native}" -Isrc \
                 ocean/drive/sweep.cu -lcublas -lcusolver -lcurand -o build/drive_sweep
-            DRIVE_CUDA=(-DDRIVE_FUSED_CUDA build/drive_encoder.o -ltorch_cuda -lc10_cuda "$CUDART" "-Wl,-rpath,$(dirname "$CUDART")")
+            DRIVE_CUDA=(-I"$(dirname "$(dirname "$(command -v nvcc)")")/include" -DDRIVE_FUSED_CUDA build/drive_encoder.o -ltorch_cuda -lc10_cuda "$CUDART" "-Wl,-rpath,$(dirname "$CUDART")")
         fi
         "${CXX:-clang++}" -std=c++17 -O2 -fopenmp -I. -Isrc "${INCLUDES[@]}" \
             -isystem "$LIBTORCH/include" -isystem "$LIBTORCH/include/torch/csrc/api/include" \

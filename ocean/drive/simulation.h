@@ -208,8 +208,13 @@ typedef struct Log Log;
 
 
 
+typedef struct {
+    float x, y, length, dir_x, dir_y;
+} RoadSegment;
+
 typedef struct Entity Entity;
 struct Entity {
+    RoadSegment *road_segments;
     int scenario_id;
     int type;
     int id;
@@ -285,6 +290,7 @@ struct Entity {
 
 void free_entity(Entity *entity) {
     // free trajectory arrays
+    free(entity->road_segments);
     free(entity->traj_x);
     free(entity->traj_y);
     free(entity->traj_z);
@@ -502,6 +508,7 @@ struct Drive {
     float *lane_dist;
     float *lane_heap_d;
     int *lane_next;
+    int (*junctions)[1 + LANE_SUCC_MAX];
     int *lane_poly_start;
     int *lane_heap_i;
     int lane_heap_cap;
@@ -638,7 +645,7 @@ Entity *load_map_binary(const char *filename, Drive *env) {
     fread(&env->num_objects, sizeof(int), 1, file);
     fread(&env->num_roads, sizeof(int), 1, file);
     env->num_entities = env->num_objects + env->num_roads;
-    Entity *entities = (Entity *)malloc(env->num_entities * sizeof(Entity));
+    Entity *entities = (Entity *)calloc(env->num_entities, sizeof(Entity));
 
     for (int i = 0; i < env->num_entities; i++) {
         // Read base entity data
@@ -887,9 +894,17 @@ void init_grid_map(Drive *env) {
     for (int i = 0; i < env->num_entities; i++) {
         if (env->entities[i].type > 3 &&
             env->entities[i].type < 7) { // NOTE: Only Road Edges, Lines, and Lanes in grid map
+            Entity *road = &env->entities[i];
+            road->road_segments = calloc(road->array_size, sizeof(RoadSegment));
             for (int j = 0; j < env->entities[i].array_size - 1; j++) {
                 float x_center = (env->entities[i].traj_x[j] + env->entities[i].traj_x[j + 1]) / 2;
                 float y_center = (env->entities[i].traj_y[j] + env->entities[i].traj_y[j + 1]) / 2;
+                float dx = road->traj_x[j+1] - x_center;
+                float dy = road->traj_y[j+1] - y_center;
+                float length = sqrtf(dx*dx + dy*dy);
+                road->road_segments[j] = (RoadSegment){x_center, y_center,
+                    length/MAX_ROAD_SEGMENT_LENGTH, length>0 ? dx/length : dx,
+                    length>0 ? dy/length : dy};
                 int grid_index = getGridIndex(env, x_center, y_center);
                 add_entity_to_grid(env, grid_index, i, j, cell_entities_insert_index);
             }
@@ -2228,6 +2243,7 @@ void compute_observations(Drive *env) {
             corner_y[c] = ego_entity->y + (ox * half_length * sin_heading + oy * half_width * cos_heading);
             corner_count[c] = 0;
         }
+        const float extent = 50.01f + half_length + half_width;
         int corner_scan = (env->spawn_agents > 0) ? env->active_agent_count : MAX_AGENTS;
         for (int j = 0; j < corner_scan; j++) {
             int index = -1;
@@ -2241,6 +2257,8 @@ void compute_observations(Drive *env) {
             Entity *other_entity = &env->entities[index];
             if (other_entity->type > 3 || other_entity->removed || ego_entity->removed)
                 continue;
+            if (fabsf(other_entity->x-ego_entity->x)>extent ||
+                fabsf(other_entity->y-ego_entity->y)>extent) continue;
             for (int c = 0; c < CORNER_VIEWS; c++) {
                 float dx = other_entity->x - corner_x[c];
                 float dy = other_entity->y - corner_y[c];
@@ -2277,52 +2295,17 @@ void compute_observations(Drive *env) {
             int entity_idx = entity_list[k].entity_idx;
             int geometry_idx = entity_list[k].geometry_idx;
 
-            // Validate entity_idx before accessing
-            if (entity_idx < 0 || entity_idx >= env->num_entities) {
-                printf("ERROR: Invalid entity_idx %d (max: %d)\n", entity_idx, env->num_entities - 1);
-                continue;
-            }
-
-            Entity *entity = &env->entities[entity_idx];
-
-            // Validate geometry_idx before accessing
-            if (geometry_idx < 0 || geometry_idx >= entity->array_size) {
-                printf("ERROR: Invalid geometry_idx %d for entity %d (max: %d)\n", geometry_idx, entity_idx,
-                       entity->array_size - 1);
-                continue;
-            }
-            float start_x = entity->traj_x[geometry_idx];
-            float start_y = entity->traj_y[geometry_idx];
-            float end_x = entity->traj_x[geometry_idx + 1];
-            float end_y = entity->traj_y[geometry_idx + 1];
-            float mid_x = (start_x + end_x) / 2.0f;
-            float mid_y = (start_y + end_y) / 2.0f;
-            float rel_x = mid_x - ego_entity->x;
-            float rel_y = mid_y - ego_entity->y;
-            float x_obs = rel_x * cos_heading + rel_y * sin_heading;
-            float y_obs = -rel_x * sin_heading + rel_y * cos_heading;
-            float length = relative_distance_2d(mid_x, mid_y, end_x, end_y);
-            float width = 0.1;
-            // Calculate angle from ego to midpoint (vector from ego to midpoint)
-            float dx = end_x - mid_x;
-            float dy = end_y - mid_y;
-            float dx_norm = dx;
-            float dy_norm = dy;
-            float hypot = sqrtf(dx * dx + dy * dy);
-            if (hypot > 0) {
-                dx_norm /= hypot;
-                dy_norm /= hypot;
-            }
-            // Compute sin and cos of relative angle directly without atan2f
-            float cos_angle = dx_norm * cos_heading + dy_norm * sin_heading;
-            float sin_angle = -dx_norm * sin_heading + dy_norm * cos_heading;
-            obs[obs_idx] = x_obs * 0.02f;
-            obs[obs_idx + 1] = y_obs * 0.02f;
-            obs[obs_idx + 2] = length / MAX_ROAD_SEGMENT_LENGTH;
-            obs[obs_idx + 3] = width / MAX_ROAD_SCALE;
-            obs[obs_idx + 4] = cos_angle;
-            obs[obs_idx + 5] = sin_angle;
-            obs[obs_idx + 6] = entity->type - 4.0f;
+            const Entity *road = &env->entities[entity_idx];
+            const RoadSegment *segment = &road->road_segments[geometry_idx];
+            float dx = segment->x - ego_entity->x;
+            float dy = segment->y - ego_entity->y;
+            obs[obs_idx] = (dx*cos_heading + dy*sin_heading)*0.02f;
+            obs[obs_idx+1] = (-dx*sin_heading + dy*cos_heading)*0.02f;
+            obs[obs_idx+2] = segment->length;
+            obs[obs_idx+3] = 0.1f/MAX_ROAD_SCALE;
+            obs[obs_idx+4] = segment->dir_x*cos_heading + segment->dir_y*sin_heading;
+            obs[obs_idx+5] = -segment->dir_x*sin_heading + segment->dir_y*cos_heading;
+            obs[obs_idx+6] = road->type-4.0f;
             obs_idx += 7;
         }
         int remaining_obs = (MAX_ROAD_SEGMENT_OBSERVATIONS - list_size) * 7;
@@ -2332,6 +2315,8 @@ void compute_observations(Drive *env) {
 }
 
 static void free_lanes(Drive *env) {
+    free(env->junctions);
+    env->junctions = NULL;
     free(env->lane_cross);
     env->lane_cross = NULL;
     free(env->lane_x);
@@ -2461,6 +2446,7 @@ static void build_lanes(Drive *env) {
     int *ip = (int *)(f + fcount);
     env->lane_n = n;
     env->lane_polys = polys;
+    env->junctions = calloc(polys,sizeof(*env->junctions));
     env->lane_heap_cap = heap_cap;
     env->lane_x = f;
     env->lane_y = f + n;
@@ -2497,7 +2483,7 @@ static void build_lanes(Drive *env) {
             env->lane_y[cursor] = e->traj_y[k];
             env->lane_hx[cursor] = dx;
             env->lane_hy[cursor] = dy;
-            env->lane_next[cursor] = (k + 1 < e->array_size) ? cursor + 1 : -1;
+            env->lane_next[cursor] = (k + 1 < e->array_size) ? cursor + 1 : -pi; // Negative values index the polyline-end cache.
             cursor++;
         }
     }
@@ -2520,6 +2506,12 @@ static int lane_succ(Drive *env, int node, int *out) {
             return 0;
         out[0] = nxt;
         return 1;
+    }
+    int *cached = env->junctions ? env->junctions[-nxt-1] : NULL;
+    if (cached && cached[0]) {
+        int count = cached[0]-1;
+        memcpy(out,cached+1,count*sizeof(int));
+        return count;
     }
     int nout = 0;
     float x = env->lane_x[node];
@@ -2550,6 +2542,10 @@ static int lane_succ(Drive *env, int node, int *out) {
         if (nout >= LANE_SUCC_MAX)
             break;
         out[nout++] = s;
+    }
+    if (cached) {
+        cached[0] = nout+1; // Zero means the junction has not been visited.
+        memcpy(cached+1,out,nout*sizeof(int));
     }
     return nout;
 }
@@ -3078,7 +3074,10 @@ static int lead_vehicle(Drive *env, int agent_idx, float *gap_out, float *v_lead
             if (fwd <= 0.0f)
                 continue;
             float left = -dx * ego->heading_y + dy * ego->heading_x;
-            if (fabsf(atan2f(left, fwd)) > cone)
+            // Only angles at the rounding boundary need the trigonometric test.
+            float lateral = fabsf(left);
+            if (lateral > fwd * (tanf(cone)+1e-6f) ||
+                (lateral >= fwd * (tanf(cone)-1e-6f) && fabsf(atan2f(left, fwd)) > cone))
                 continue;
             float gap = fwd - 0.5f * ego->length - 0.5f * other->length;
             if (gap < 0.0f)

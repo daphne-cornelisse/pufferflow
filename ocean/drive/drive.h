@@ -51,9 +51,11 @@ struct Env {
     Log log;
     int num_agents, tag, boundary_reached;
     unsigned int rng;
+    int external_observations;
 };
 
 Env *my_vec_init(int *count, int *starts, int *counts, Dict *vec, Dict *kwargs);
+void drive_bind_observations(Env *env, float *observations);
 void drive_record_frame(Env *env, const char *path);
 void drive_set_length(Env *env, int length);
 int drive_truncated(Env *env, int i);

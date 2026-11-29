@@ -939,12 +939,12 @@ std::vector<at::Tensor> drive_encoder_forward(at::TensorList inputs) {
     auto out = at::empty({B, kHidden}, obs.options());
     auto cat = at::empty({B, kCat}, obs.options());
     int nwarps = warp_count(B);
-    static bool once = false;
-    if (!once) {
+    static const bool initialized = []() {
         set_smem((const void*)drive_fwd_kernel);
         set_smem((const void*)drive_bwd_kernel);
-        once = true;
-    }
+        return true;
+    }();
+    (void)initialized;
     drive_fwd_kernel<<<nwarps / kWarpsPerBlock, kThreads, SMEM_BYTES, stream>>>(
         obs.data_ptr<float>(), B, ego_w1.data_ptr<float>(), ego_b1.data_ptr<float>(), ego_ln_g.data_ptr<float>(),
         ego_ln_b.data_ptr<float>(), ego_w2.data_ptr<float>(), ego_b2.data_ptr<float>(),
@@ -1029,12 +1029,12 @@ std::vector<at::Tensor> drive_encoder_backward(at::Tensor grad, at::TensorList i
     auto corner_arg = at::empty({kCornerViews, B, kEnc}, opt.dtype(at::kInt));
     auto shared_T = transpose_shared(shared_w, stream);
 
-    static bool once = false;
-    if (!once) {
+    static const bool initialized = []() {
         set_smem((const void*)drive_fwd_kernel);
         set_smem((const void*)drive_bwd_kernel);
-        once = true;
-    }
+        return true;
+    }();
+    (void)initialized;
     drive_bwd_kernel<<<nwarps / kWarpsPerBlock, kThreads, SMEM_BYTES, stream>>>(
         grad.data_ptr<float>(), obs.data_ptr<float>(), B, ego_w1.data_ptr<float>(), ego_b1.data_ptr<float>(),
         ego_ln_g.data_ptr<float>(), ego_ln_b.data_ptr<float>(), ego_w2.data_ptr<float>(), ego_b2.data_ptr<float>(),

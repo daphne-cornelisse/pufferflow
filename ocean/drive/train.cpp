@@ -6,6 +6,9 @@
 #include <iostream>
 #include <unistd.h>
 #include <omp.h>
+#ifdef DRIVE_FUSED_CUDA
+#include <c10/cuda/CUDAGuard.h>
+#endif
 
 using Metrics = std::map<std::string,double>;
 using Clock = std::chrono::steady_clock;
@@ -19,9 +22,9 @@ struct Fleet {
     Tensor obs, actions, rewards, terminals, truncated, dead;
     std::optional<State> state;
 
-    Fleet(Dict *cfg, int maps, int density, bool fixed = false)
+    Fleet(Dict *cfg, int maps, int density, bool fixed = false, bool pinned = false)
         : count(maps), cars(maps*density), scenes(maps),
-          obs(torch::zeros({cars, OBS_SIZE})), actions(torch::zeros({cars, 2})),
+          obs(torch::zeros({cars, OBS_SIZE}, torch::TensorOptions().pinned_memory(pinned))), actions(torch::zeros({cars, 2})),
           rewards(torch::zeros(cars)), terminals(torch::zeros(cars)),
           truncated(torch::zeros(cars)), dead(torch::zeros(cars)) {
         Dict envcfg{};
@@ -37,6 +40,7 @@ struct Fleet {
                 e.agents[i] = {obs.data_ptr<float>()+j*OBS_SIZE, actions.data_ptr<float>()+j*2,
                     rewards.data_ptr<float>()+j, terminals.data_ptr<float>()+j, nullptr, 0};
             }
+            drive_bind_observations(&e,e.agents[0].observations);
             puf_reset(&e);
         }
         dict_clear(&envcfg);
@@ -44,7 +48,7 @@ struct Fleet {
     ~Fleet() { for (auto &e : scenes) puf_close(&e); }
     void step(Tensor a) {
         actions.copy_(a);
-        #pragma omp parallel for
+        #pragma omp parallel for if(!omp_in_parallel())
         for (int m = 0; m < count; m++) {
             auto &e = scenes[m];
             puf_step(&e);
@@ -53,8 +57,7 @@ struct Fleet {
         }
     }
     void length(int n) { for (auto &e : scenes) drive_set_length(&e,n); }
-    Log collect() {
-        Log sum{};
+    void collect(Log &sum) {
         for (auto &e : scenes) {
             sum.n += e.log.n;
             sum.cruise_agents += e.log.cruise_agents;
@@ -74,7 +77,6 @@ struct Fleet {
             sum.failures_per_mile += e.log.failures_per_mile;
             e.log = {};
         }
-        return sum;
     }
 };
 
@@ -97,21 +99,17 @@ Decisions decide(Tensor logits, Tensor actions = {}) {
 }
 
 struct Batch { Tensor obs, act, logp, value, reward, done, mask; };
-Batch rollout(DrivePolicy &p, Fleet &f, int tmax, torch::Device device, double gamma, Metrics &stats) {
+Batch rollout(DrivePolicy &p, Fleet &f, Batch b, int tmax, torch::Device device, double gamma, Metrics &stats) {
     auto start = Clock::now();
     torch::NoGradGuard guard;
     f.state.reset();
     f.dead.zero_();
     int n = f.cars;
-    auto zeros = [&] { return torch::zeros({2*n,tmax}, device); };
-    Batch b{torch::empty({2*n,tmax,OBS_SIZE}, device),
-        torch::empty({2*n,tmax,2}, torch::TensorOptions().dtype(torch::kLong).device(device)),
-        zeros(),zeros(),zeros(),zeros(),zeros()};
     for (int seg = 0; seg < 2; seg++) {
         for (int t = 0; t < tmax; t++) {
             auto slot = [&](Tensor x) { return x.narrow(0,seg*n,n).select(1,t); };
             auto stage = Clock::now();
-            auto x = f.obs.to(device);
+            auto x = f.obs.to(device,torch::kFloat32,true);
             slot(b.obs).copy_(x);
             stats["performance/eval_copy"] += elapsed(stage);
             stage = Clock::now();
@@ -150,6 +148,48 @@ Batch rollout(DrivePolicy &p, Fleet &f, int tmax, torch::Device device, double g
     b.reward.mul_(b.mask);
     b.value.mul_(b.mask);
     b.done.masked_fill_(b.mask == 0, 1);
+    stats["performance/eval"] = elapsed(start);
+    return b;
+}
+
+using Buffers = std::vector<std::unique_ptr<Fleet>>;
+
+static Batch collect_rollout(DrivePolicy &policy, Buffers &buffers, int tmax,
+                             torch::Device device, double gamma, int threads, Metrics &stats) {
+    auto start = Clock::now();
+    int n = buffers.size()*buffers.front()->cars;
+    auto zeros = [&] { return torch::zeros({2*n,tmax}, device); };
+    Batch b{torch::empty({2*n,tmax,OBS_SIZE}, device),
+        torch::empty({2*n,tmax,2}, torch::TensorOptions().dtype(torch::kLong).device(device)),
+        zeros(),zeros(),zeros(),zeros(),zeros()};
+    std::vector<Metrics> timings(buffers.size());
+    std::vector<std::exception_ptr> errors(buffers.size());
+#ifdef DRIVE_FUSED_CUDA
+    if (device.is_cuda()) c10::cuda::getCurrentCUDAStream().synchronize();
+#endif
+    #pragma omp parallel for schedule(static) num_threads(threads)
+    for (size_t i=0; i<buffers.size(); i++) {
+        try {
+#ifdef DRIVE_FUSED_CUDA
+            std::optional<c10::cuda::CUDAStreamGuard> guard;
+            if (device.is_cuda()) guard.emplace(c10::cuda::getStreamFromPool());
+#endif
+            int rows = 2*buffers[i]->cars;
+            auto part = [&](Tensor x) { return x.narrow(0,i*rows,rows); };
+            Batch slice{part(b.obs),part(b.act),part(b.logp),part(b.value),
+                        part(b.reward),part(b.done),part(b.mask)};
+            rollout(policy,*buffers[i],slice,tmax,device,gamma,timings[i]);
+            timings[i]["vec/active_threads"] = omp_get_num_threads();
+#ifdef DRIVE_FUSED_CUDA
+            if (guard) guard->current_stream().synchronize();
+#endif
+        } catch (...) {
+            errors[i] = std::current_exception();
+        }
+    }
+    for (auto &err : errors) if (err) std::rethrow_exception(err);
+    for (auto &timing : timings)
+        for (auto &[key,value] : timing) stats[key] += value/timings.size();
     stats["performance/eval"] = elapsed(start);
     return b;
 }
@@ -270,7 +310,8 @@ Log evaluate(DrivePolicy &p, Dict *cfg, torch::Device device, const std::string 
         f.step(decide(logits).action.squeeze(1));
         if (f.truncated.all().item<bool>()) break;
     }
-    auto log = f.collect();
+    Log log{};
+    f.collect(log);
     dict_clear(&eval);
     return log;
 }
@@ -348,7 +389,11 @@ int main(int argc, char **argv) {
     auto *env = puf_ini_section(&ini,"env",0);
     torch::Device device(dict_get_str(cfg,"device"));
     int seed = puf_ini_get(&ini,"base","seed");
-    omp_set_num_threads(puf_ini_get(&ini,"vec","num_threads"));
+    int threads = puf_ini_get(&ini,"vec","num_threads");
+    TORCH_CHECK(threads>0);
+    torch::set_num_threads(1);
+    omp_set_dynamic(0);
+    omp_set_num_threads(threads);
     torch::manual_seed(seed);
     srand(seed);
     DrivePolicy policy;
@@ -358,12 +403,19 @@ int main(int argc, char **argv) {
     long budget = dict_get(cfg,"total_timesteps"), steps = 0;
     int horizon = dict_get(cfg,"horizon"), density = dict_get(env,"spawn_agents");
     int slots = puf_ini_get(&ini,"vec","total_agents");
-    int workers = puf_ini_get(&ini,"vec","num_buffers");
-    int per_worker = slots/workers;
-    TORCH_CHECK(horizon>=2 && density>0 && per_worker>=density && budget>0);
-    auto fleet = [&] { return std::make_unique<Fleet>(env,workers*(per_worker/density),density); };
+    int buffers = puf_ini_get(&ini,"vec","num_buffers");
+    TORCH_CHECK(buffers>0 && slots%buffers==0 && density>0);
+    int per_worker = slots/buffers;
+    TORCH_CHECK(horizon>=2 && per_worker>=density && budget>0);
+    auto fleet = [&] {
+        Buffers result;
+        for (int i=0;i<buffers;i++)
+            result.emplace_back(std::make_unique<Fleet>(env,per_worker/density,density,false,device.is_cuda()));
+        return result;
+    };
     auto f = fleet();
-    long schedule_epochs = std::max(1L,budget/(2*f->cars*horizon));
+    long schedule_epochs = std::max(1L,budget/(2*buffers*f.front()->cars*horizon));
+    std::cerr << "Rollout: " << threads << " threads, " << buffers << " buffers" << std::endl;
     std::filesystem::path dir = puf_ini_get_str(&ini,"base","log_dir");
     dir /= std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
     std::filesystem::create_directories(dir);
@@ -379,15 +431,16 @@ int main(int argc, char **argv) {
     Metrics cumulative_times;
     for (int epoch=0; steps<budget; epoch++) {
         int length = 128+int(128.*steps/budget);
-        f->length(length);
+        for (auto &buffer : f) buffer->length(length);
         Metrics stats;
         auto epoch_start = Clock::now();
-        auto b = rollout(policy,*f,horizon,device,dict_get(cfg,"gamma"),stats);
+        auto b = collect_rollout(policy,f,horizon,device,dict_get(cfg,"gamma"),threads,stats);
         steps += b.value.numel();
         double cosine = (1+std::cos(M_PI*epoch/schedule_epochs))/2;
         adam.param_groups()[0].options().set_lr(lr*cosine);
 
-        auto log = f->collect();
+        Log log{};
+        for (auto &buffer : f) buffer->collect(log);
         std::ostringstream row;
         row << "{\"agent_steps\":" << steps << ",\"epoch\":" << epoch+1;
         double adv = update(policy,adam,b,cfg,dict_get(cfg,"ent_coef"),stats,row,epoch);
@@ -398,6 +451,8 @@ int main(int argc, char **argv) {
         stats["learning_rate"] = lr*cosine;
         stats["ent_coef"] = dict_get(cfg,"ent_coef");
         stats["uptime"] = elapsed(start);
+        stats["vec/num_threads"] = threads;
+        stats["vec/num_buffers"] = buffers;
         stats["SPS"] = b.value.numel()/elapsed(epoch_start);
         if (log.n) {
             stats["environment/n"] = log.n;
@@ -458,7 +513,7 @@ int main(int argc, char **argv) {
         }
         if (steps<budget && density<176 && density+8<=per_worker && adv<0.05) {
             density += 8;
-            f.reset();
+            f.clear();
             f = fleet();
         }
     }
