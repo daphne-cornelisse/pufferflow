@@ -328,7 +328,11 @@ Log evaluate(DrivePolicy &p, Dict *cfg, torch::Device device, const std::string 
     return log;
 }
 
+int drive_bc_command(int argc,char **argv);
+
 int main(int argc, char **argv) {
+    if (argc>1 && (std::string(argv[1])=="ade" || std::string(argv[1])=="bc-prepare" ||
+                   std::string(argv[1])=="bc-train")) return drive_bc_command(argc,argv);
     if (argc>=3 && std::string(argv[1])=="sweep") {
         argv[1] = argv[0];
         argv[0] = (char *)"build/drive_sweep";

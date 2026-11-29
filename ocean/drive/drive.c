@@ -124,3 +124,5 @@ void drive_bind_observations(Env *env, float *observations) {
     env->sim->observations = observations;
     env->external_observations = 1;
 }
+
+#include "offline.h"

@@ -21,3 +21,36 @@ The first update, every 250th update, and the final update include a self-play e
 To render a saved native policy, run `./puffer render CHECKPOINT OUTPUT.mp4`. The camera stays with the selected car while it is active and follows another car if that one leaves the scene.
 
 Run the native Protein curriculum sweep with `./puffer sweep config/curriculum.ini --wandb`. The overlay specifies the search ranges and initial trial. It samples the training budget, learning rate, entropy coefficient, gamma, lambda, goal reward, speed reward weight and width, acceleration penalty, and LSTM layer count (1–3). Trial runs use the W&B group `drive_port_curriculum`, with sampled parameters stored in each run's config.
+
+## Expert replay and behavioral cloning
+
+Build the normal Drive executable as above. The offline input is a directory of PufferDrive trajectory binaries (`map_*.bin` from the PufferDrive WOMD or I-24 exporter). Each file contains the logged actor positions, velocities, headings, validity flags, goals, and road geometry. For full-length I-24 data from the copied PufferFlow converters, follow [the utility commands](../../utils/README.md). If starting with WOMD JSON, the source checkout's `utils/womd.py --data_folder JSON_DIR --output_dir MAP_DIR` produces this format. The native commands take new output paths.
+
+```bash
+./puffer ade data/womd_bicycle_1000/binaries logs/womd_ade
+./puffer bc-prepare data/womd_bicycle_1000/binaries data/bc_womd
+./puffer bc-train data/bc_womd checkpoints/anchor/womd.pt 3 cpu
+```
+
+**ADE.** For each consecutive pair of valid 10 Hz vehicle states, the PufferFlow inverse computes acceleration from the change in signed longitudinal velocity and steering from the wrapped heading change, wheelbase, and next velocity. Both replays clip to the Drive command limits. The discrete replay rounds each command to the nearest of the 257 bins per head. Both use the port's bicycle integrator. Each contiguous valid interval starts at its logged pose and velocity and then runs open-loop. The first pose and transitions across gaps contribute no error. Eligibility requires at least ten valid states and movement of at least one metre from the first valid position. Eligibility is independent of replay error.
+
+The metric averages Euclidean position error over stepped frames per vehicle, then averages vehicles equally. `ade.csv` contains both errors and the number of scored transitions for every eligible track. `scenes.csv` records the input maps and counts. `summary.txt` records the aggregate. The 1,000 WOMD scenarios are a subset of the 10,000. I-24 uses a designated vehicle per scenario and aggregates by source recording in `recordings.csv`. Log replay uses `move_expert` to place each vehicle at its recorded pose.
+
+| Input | Scenes | Eligible track appearances | Scored transitions | Continuous ADE (m) | Discrete ADE (m) |
+|---|---:|---:|---:|---:|---:|
+| WOMD 1k | 1,000 | 11,014 | 667,937 | 0.6670 | 0.7065 |
+| WOMD 10k | 10,000 | 112,756 | 6,849,085 | 0.6579 | 0.6952 |
+
+The I-24 full-length calibration used the following paired mean ADE values in metres. Each eligible source vehicle contributes once, even when it appears as a neighbor in other windows. The port applies its length-scaled bicycle to both cars and trucks.
+
+| I-24 recording | Vehicles | Scored transitions | Log replay | Inferred continuous | Inferred discrete |
+|---|---:|---:|---:|---:|---:|
+| 1 | 312 | 48,702 | 0.000 | 0.234 | 1.351 |
+| 2 | 114 | 32,079 | 0.000 | 0.725 | 2.143 |
+| 3 | 280 | 90,710 | 0.000 | 1.271 | 2.170 |
+
+**Demonstrations.** `bc-prepare` also places actors at their logged poses each frame and calls the online observation encoder. It pairs the 1,575 floats for a vehicle at frame *t* with the acceleration and steering bins inferred for *t → t+1*. It uses the Drive INI's fixed target speed and reward conditioning. Every eligible WOMD vehicle supplies labels. On I-24, only the designated vehicle supplies labels. Nearby logged actors supply observation context. The two split files are row-major float32 with the labels in the final two columns. The schema records feature count, class counts, and row counts. A deterministic scenario-ID split keeps each WOMD scene in one partition. I-24 instead uses source recordings 1 and 2 for training and recording 3 for validation. A vehicle appearing as context in many windows contributes labels only in its own window.
+
+**Anchor.** `bc-train DATASET CHECKPOINT [EPOCHS] [cpu|cuda]` trains PufferFlow's feed-forward anchor architecture on the port's observations. It standardizes features using training rows only, applies three 704-unit ReLU layers, and predicts two 257-class categorical distributions. Adam minimizes the summed acceleration and steering cross-entropies with batch size 1,024 and learning rate 0.001. The default is ten epochs, with CUDA when available. The checkpoint is the epoch with the lowest held-out summed negative log-likelihood (NLL). The TorchScript export includes normalization and accepts float32 observations shaped `[B, 1575]`, returning acceleration and steering **logits** in that order. Loading with `torch::jit::load` and applying softmax per head gives the frozen anchor distributions. Training checks both reloaded heads against the in-memory model before publishing a checkpoint.
+
+The three-epoch CPU run on WOMD 1k used 608,900 training examples from 905 scenes and 59,037 validation examples from 95 scenes. Epoch 1 had the best validation NLL (7.762, versus 8.244 for constant smoothed training-set action frequencies). Its exact-bin validation accuracies were 4.20% for acceleration and 24.48% for steering. These are supervised metrics. Evaluating the learned anchor in closed-loop driving is a separate experiment.
