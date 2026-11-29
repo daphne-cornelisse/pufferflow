@@ -13,3 +13,7 @@ bash build.sh drive
 The 2B-step budget and reference hyperparameters are in `config/drive.ini`. The four training maps are in `data/carla/binaries`. Each scene starts with 128 cars. The trainer samples a target speed for each car and increases density by eight when mean absolute advantage falls below 0.05, up to 176 cars per scene. The fixed evaluation uses 128 cars per town and a 300-step episode at a target speed of 10 m/s.
 
 The trainer writes history and policy checkpoints under `logs/<run>/`. With `--wandb`, it also streams metrics using curl and jq with netrc credentials or `WANDB_API_KEY`. Compare the final training metric `metrics/safe_cruising_score` and fixed evaluation metric `eval/carla_safe_cruising_rate`. The source run `jil34n5x` reported 0.80482 and 0.90180 respectively.
+
+The trainer logs masked PPO diagnostics under `losses/`, episode aggregates under `environment/`, and cruise metrics under `metrics/`. Cruise scores are emitted when a scene finishes. W&B keeps the last reported score in its summary between episodes. Every 50 updates the trainer logs an advantage histogram.
+
+The first update, every 250th update, and the final update include a self-play evaluation and a fixed CARLA evaluation. The self-play evaluation records a follow-camera MP4 from one of the four towns under `media/videos/` in the run directory. W&B publishes it as `render/self_play`.

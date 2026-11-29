@@ -33,17 +33,38 @@ result=$(jq -nc --arg query "$mutation" --arg name "$run" --arg model "$project"
 entity=$(jq -er '.data.upsertBucket.bucket.project.entity.name // error((.errors|tostring))' <<< "$result")
 endpoint="$base/files/$entity/$project/$run/file_stream"
 echo "W&B run $entity/$project/$run" >&2
+upload_video() {
+    local file=$1 relative=$2 result url
+    local mutation='mutation Files($entity:String!,$project:String!,$run:String!,$files:[String!]!){createRunFiles(input:{entityName:$entity,projectName:$project,runName:$run,files:$files}){uploadHeaders files{name uploadUrl}}}'
+    result=$(jq -nc --arg query "$mutation" --arg entity "$entity" --arg project "$project" \
+        --arg run "$run" --arg file "$relative" \
+        '{query:$query,variables:{entity:$entity,project:$project,run:$run,files:[$file]}}' |
+        "${request[@]}" "$base/graphql" --data-binary @-)
+    url=$(jq -er '.data.createRunFiles.files[0].uploadUrl // error((.errors|tostring))' <<< "$result")
+    local headers=()
+    while IFS= read -r header; do headers+=(-H "$header"); done < <(
+        jq -r '.data.createRunFiles.uploadHeaders[]?' <<< "$result")
+    curl --silent --show-error --fail --retry 3 "${headers[@]}" --upload-file "$file" "$url" >/dev/null
+}
 set +e
-"$binary" "${args[@]}" | (
+DRIVE_WANDB_STREAM=1 "$binary" "${args[@]}" | (
     set -e
     offset=0
-    while IFS= read -r row; do
+    summary="{}"
+    while IFS=$'\t' read -r dir row; do
         echo "$row"
         [[ $row == '{'* ]] || continue
-        jq -nc --argjson row "$row" --argjson offset "$offset" \
+        relative=$(jq -r '."render/self_play".path // empty' <<< "$row")
+        if [[ -n $relative ]]; then
+            upload_video "$dir/$relative" "$relative"
+            digest=$(sha256sum "$dir/$relative")
+            row=$(jq -c --arg digest "${digest%% *}" '."render/self_play".sha256=$digest' <<< "$row")
+        fi
+        summary=$(jq -nc --argjson previous "$summary" --argjson row "$row" '$previous+$row')
+        jq -nc --argjson summary "$summary" --argjson row "$row" --argjson offset "$offset" \
             '($row+{_step:$row.agent_steps,_timestamp:now}) as $r |
             {files:{"wandb-history.jsonl":{offset:$offset,content:[($r|tojson)]},
-            "wandb-summary.json":{offset:0,content:[($r|tojson)]}}}' |
+            "wandb-summary.json":{offset:0,content:[(($summary+$r)|tojson)]}}}' |
             "${request[@]}" "$endpoint" --data-binary @- >/dev/null
         offset=$((offset+1))
     done

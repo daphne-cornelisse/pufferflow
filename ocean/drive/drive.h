@@ -54,6 +54,7 @@ struct Env {
 };
 
 Env *my_vec_init(int *count, int *starts, int *counts, Dict *vec, Dict *kwargs);
+void drive_record_frame(Env *env, const char *path);
 void drive_set_length(Env *env, int length);
 int drive_truncated(Env *env, int i);
 #ifdef __cplusplus

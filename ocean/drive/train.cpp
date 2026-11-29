@@ -6,6 +6,12 @@
 #include <unistd.h>
 #include <omp.h>
 
+using Metrics = std::map<std::string,double>;
+using Clock = std::chrono::steady_clock;
+static double elapsed(Clock::time_point start) {
+    return std::chrono::duration<double>(Clock::now()-start).count();
+}
+
 struct Fleet {
     int count, cars;
     std::vector<Env> scenes;
@@ -54,8 +60,17 @@ struct Fleet {
             sum.safe_cruising_score += e.log.safe_cruising_score;
             sum.speeding_rate += e.log.speeding_rate;
             sum.free_flow_efficiency += e.log.free_flow_efficiency;
+            sum.score += e.log.score;
             sum.collision_rate += e.log.collision_rate;
             sum.offroad_rate += e.log.offroad_rate;
+            sum.episode_length += e.log.episode_length;
+            sum.episode_return += e.log.episode_return;
+            sum.completion_rate += e.log.completion_rate;
+            sum.offroad_per_agent += e.log.offroad_per_agent;
+            sum.collisions_per_agent += e.log.collisions_per_agent;
+            sum.route_progress += e.log.route_progress;
+            sum.displacement_error_avg += e.log.displacement_error_avg;
+            sum.failures_per_mile += e.log.failures_per_mile;
             e.log = {};
         }
         return sum;
@@ -81,7 +96,8 @@ Decisions decide(Tensor logits, Tensor actions = {}) {
 }
 
 struct Batch { Tensor obs, act, logp, value, reward, done, mask; };
-Batch rollout(DrivePolicy &p, Fleet &f, int tmax, torch::Device device, double gamma) {
+Batch rollout(DrivePolicy &p, Fleet &f, int tmax, torch::Device device, double gamma, Metrics &stats) {
+    auto start = Clock::now();
     torch::NoGradGuard guard;
     f.state.reset();
     f.dead.zero_();
@@ -93,8 +109,11 @@ Batch rollout(DrivePolicy &p, Fleet &f, int tmax, torch::Device device, double g
     for (int seg = 0; seg < 2; seg++) {
         for (int t = 0; t < tmax; t++) {
             auto slot = [&](Tensor x) { return x.narrow(0,seg*n,n).select(1,t); };
+            auto stage = Clock::now();
             auto x = f.obs.to(device);
             slot(b.obs).copy_(x);
+            stats["performance/eval_copy"] += elapsed(stage);
+            stage = Clock::now();
             // Bound inference workspace on large fleets.
             std::vector<Tensor> h,c,a;
             int offset = 0;
@@ -112,6 +131,8 @@ Batch rollout(DrivePolicy &p, Fleet &f, int tmax, torch::Device device, double g
             }
             f.state = State{torch::cat(h,1),torch::cat(c,1)};
             auto actions = torch::cat(a);
+            stats["performance/eval_forward"] += elapsed(stage);
+            stage = Clock::now();
             slot(b.act).copy_(actions);
             slot(b.mask).copy_(1-f.dead);
             slot(b.done).copy_((f.truncated+f.terminals).clamp_max(1));
@@ -119,12 +140,16 @@ Batch rollout(DrivePolicy &p, Fleet &f, int tmax, torch::Device device, double g
             if (t) slot(b.reward).add_((f.truncated*(1-f.terminals)).to(device)*gamma*
                 b.value.narrow(0,seg*n,n).select(1,t-1));
             f.dead = (f.dead+f.terminals).clamp_max(1)*(1-f.truncated);
+            stats["performance/eval_misc"] += elapsed(stage);
+            stage = Clock::now();
             f.step(actions);
+            stats["performance/env"] += elapsed(stage);
         }
     }
     b.reward.mul_(b.mask);
     b.value.mul_(b.mask);
     b.done.masked_fill_(b.mask == 0, 1);
+    stats["performance/eval"] = elapsed(start);
     return b;
 }
 
@@ -138,7 +163,9 @@ Tensor advantages(const Batch &b, Tensor ratio, double gamma, double lambda) {
     return adv;
 }
 
-double update(DrivePolicy &p, torch::optim::Adam &adam, Batch &b, Dict *cfg, double entropy_weight) {
+double update(DrivePolicy &p, torch::optim::Adam &adam, Batch &b, Dict *cfg, double entropy_weight, Metrics &stats, std::ostream &row, int epoch) {
+    auto start = Clock::now();
+    Tensor last_adv;
     auto ratio = torch::ones_like(b.value);
     int rows = b.value.size(0), horizon = b.value.size(1);
     int mb = std::min(rows,(int)dict_get(cfg,"minibatch_size")/horizon);
@@ -146,8 +173,24 @@ double update(DrivePolicy &p, torch::optim::Adam &adam, Batch &b, Dict *cfg, dou
     double abs_mean = 0;
     double clip = dict_get(cfg,"clip_coef"), vf_clip = dict_get(cfg,"vf_clip_coef");
     for (int it = 0; it < rows/mb; it++) {
+        auto stage = Clock::now();
         auto adv = advantages(b,ratio,dict_get(cfg,"gamma"),dict_get(cfg,"gae_lambda"));
         if (!it) abs_mean = adv.masked_select(b.mask.to(torch::kBool)).abs().mean().item<double>();
+        last_adv = adv;
+        if (!it && epoch%50 == 0) {
+            auto vals = adv.masked_select(b.mask.to(torch::kBool)).detach().flatten();
+            if (vals.numel()>20000) vals = vals.slice(0,0,vals.numel(),(vals.numel()+19999)/20000);
+            if (vals.numel()) {
+                auto [counts,edges] = torch::histogram(vals.cpu(),64);
+                row << ",\"losses/adv_distribution\":{\"_type\":\"histogram\",\"bins\":[";
+                for (int j=0;j<65;j++) row << (j?",":"") << edges[j].item<float>();
+                row << "],\"values\":[";
+                for (int j=0;j<64;j++) row << (j?",":"") << counts[j].item<int>();
+                row << "]}";
+            }
+        }
+        stats["performance/train_misc"] += elapsed(stage);
+        stage = Clock::now();
         auto weights = adv.abs().sum(1).pow(dict_get(cfg,"prio_alpha"))+1e-6;
         auto idx = weights.multinomial(mb,false);
         auto mask = b.mask.index_select(0,idx);
@@ -156,13 +199,18 @@ double update(DrivePolicy &p, torch::optim::Adam &adam, Batch &b, Dict *cfg, dou
         if (!valid.numel()) continue;
         auto normalized = (selected-valid.mean())/(valid.numel()>1 ? valid.std()+1e-8 : torch::ones_like(valid));
         double count = mask.sum().item<double>();
+        stats["performance/train_copy"] += elapsed(stage);
         adam.zero_grad();
         int offset = 0;
         // Accumulate one optimizer minibatch while bounding encoder activation memory.
         for (auto ids : idx.split(b.obs.is_cuda() ? mb : std::max(1,512/horizon))) {
+            stage = Clock::now();
             auto [logits,v,state] = p.forward(b.obs.index_select(0,ids));
             auto d = decide(logits,b.act.index_select(0,ids));
-            auto r = (d.logp-b.logp.index_select(0,ids)).exp();
+            stats["performance/train_forward"] += elapsed(stage);
+            stage = Clock::now();
+            auto logratio = d.logp-b.logp.index_select(0,ids);
+            auto r = logratio.exp();
             auto a = normalized.narrow(0,offset,ids.size(0));
             auto m = mask.narrow(0,offset,ids.size(0));
             auto old = b.value.index_select(0,ids);
@@ -171,28 +219,50 @@ double update(DrivePolicy &p, torch::optim::Adam &adam, Batch &b, Dict *cfg, dou
             auto clipped = old+(v-old).clamp(-vf_clip,vf_clip);
             auto vf = torch::maximum((v-target).square(),(clipped-target).square());
             auto loss = pg+0.5*dict_get(cfg,"vf_coef")*vf-entropy_weight*d.entropy;
+            {
+                torch::NoGradGuard guard;
+                auto diagnostics = torch::stack({pg, vf*0.5, d.entropy, -logratio,
+                    r-1-logratio, ((r-1).abs()>clip).to(r.dtype()), r});
+                auto sums = (diagnostics*m).flatten(1).sum(1).cpu().contiguous();
+                const char *keys[] = {"policy_loss","value_loss","entropy","old_approx_kl",
+                    "approx_kl","clipfrac","importance"};
+                for (int k=0;k<7;k++) stats[std::string("losses/")+keys[k]] +=
+                    sums.data_ptr<float>()[k]/(count*(rows/mb));
+            }
+            stats["performance/train_misc"] += elapsed(stage);
+            stage = Clock::now();
             ((loss*m).sum()/count).backward();
+            stats["performance/learn"] += elapsed(stage);
             ratio.index_copy_(0,ids,(r*m).detach());
             b.value.index_copy_(0,ids,v.detach());
             offset += ids.size(0);
         }
+        stage = Clock::now();
         nn::utils::clip_grad_norm_(p.parameters(),dict_get(cfg,"max_grad_norm"));
         adam.step();
+        stats["performance/learn"] += elapsed(stage);
     }
+    double var = (last_adv+b.value).var().item<double>();
+    if (var>0) stats["losses/explained_variance"] = 1-last_adv.var().item<double>()/var;
+    stats["losses/reg_loss"] = 0;
+    stats["performance/train"] = elapsed(start);
     return abs_mean;
 }
 
-Log evaluate(DrivePolicy &p, Dict *cfg, torch::Device device) {
+Log evaluate(DrivePolicy &p, Dict *cfg, torch::Device device, const std::string &video = {}) {
     torch::NoGradGuard guard;
     Dict eval{};
     dict_copy(&eval,cfg);
-    dict_set(&eval,"episode_length",300);
+    int frames = video.empty() ? 300 : 500;
+    dict_set(&eval,"episode_length",frames);
     dict_set(&eval,"async_resets",0);
     dict_set(&eval,"goal_radius",5);
     dict_set(&eval,"goal_distance_min",20);
     dict_set(&eval,"goal_distance_max",50);
     Fleet f(&eval,4,128,true);
-    for (int i=0; i<300; i++) {
+    int scene = video.empty() ? 0 : rand()%f.count;
+    for (int i=0; i<frames; i++) {
+        if (!video.empty()) drive_record_frame(&f.scenes[scene],video.c_str());
         auto [logits,value,state] = p.forward(f.obs.to(device).unsqueeze(1),f.state);
         f.state = state;
         f.step(decide(logits).action.squeeze(1));
@@ -257,23 +327,64 @@ int main(int argc, char **argv) {
     std::ofstream history(dir/"history.jsonl");
     std::cerr << "Run directory " << dir << std::endl;
     int interval = puf_ini_get(&ini,"base","eval_interval");
+    auto start = Clock::now();
+    Metrics cumulative_times;
     for (int epoch=0; steps<budget; epoch++) {
         int length = 128+int(128.*steps/budget);
         f->length(length);
-        auto b = rollout(policy,*f,horizon,device,dict_get(cfg,"gamma"));
+        Metrics stats;
+        auto epoch_start = Clock::now();
+        auto b = rollout(policy,*f,horizon,device,dict_get(cfg,"gamma"),stats);
         steps += b.value.numel();
         double cosine = (1+std::cos(M_PI*epoch/schedule_epochs))/2;
         adam.param_groups()[0].options().set_lr(lr*cosine);
-        double adv = update(policy,adam,b,cfg,dict_get(cfg,"ent_coef"));
+
         auto log = f->collect();
         std::ostringstream row;
-        row << "{\"agent_steps\":" << steps << ",\"epoch\":" << epoch+1
+        row << "{\"agent_steps\":" << steps << ",\"epoch\":" << epoch+1;
+        double adv = update(policy,adam,b,cfg,dict_get(cfg,"ent_coef"),stats,row,epoch);
+        row
             << ",\"losses/adv_abs_mean\":" << adv << ",\"curriculum/episode_length\":" << length
             << ",\"curriculum/agents_per_map\":" << density;
-        if (log.cruise_agents) row << ",\"metrics/safe_cruising_score\":" << log.safe_cruising_score/log.cruise_agents
-            << ",\"metrics/speeding_rate\":" << log.speeding_rate/log.cruise_agents
-            << ",\"metrics/free_flow_efficiency\":" << log.free_flow_efficiency/log.cruise_agents;
-        if (interval>0 && ((epoch+1)%interval==0 || steps>=budget)) {
+        stats["environment/perc_transitions_used"] = b.mask.mean().item<double>();
+        stats["learning_rate"] = lr*cosine;
+        stats["ent_coef"] = dict_get(cfg,"ent_coef");
+        stats["uptime"] = elapsed(start);
+        stats["SPS"] = b.value.numel()/elapsed(epoch_start);
+        if (log.n) {
+            stats["environment/n"] = log.n;
+            stats["environment/score"] = log.score/log.n;
+            stats["environment/collision_rate"] = log.collision_rate/log.n;
+            stats["environment/offroad_rate"] = log.offroad_rate/log.n;
+            stats["environment/episode_length"] = log.episode_length/log.n;
+            stats["environment/episode_return"] = log.episode_return/log.n;
+            stats["environment/completion_rate"] = log.completion_rate/log.n;
+            stats["environment/offroad_per_agent"] = log.offroad_per_agent/log.n;
+            stats["environment/collisions_per_agent"] = log.collisions_per_agent/log.n;
+            stats["environment/route_progress"] = log.route_progress/log.n;
+            stats["environment/displacement_error_avg"] = log.displacement_error_avg/log.n;
+            stats["environment/failures_per_mile"] = log.failures_per_mile/log.n;
+            stats["metrics/safe_cruising_score"] = log.safe_cruising_score/std::max(1.f,log.cruise_agents);
+            stats["metrics/speeding_rate"] = log.speeding_rate/std::max(1.f,log.cruise_agents);
+            stats["metrics/free_flow_efficiency"] = log.cruise_agents ? log.free_flow_efficiency/log.cruise_agents : 1;
+        }
+        for (auto &[k,v] : stats) {
+            if (k.rfind("performance/",0)==0) v = (cumulative_times[k] += v);
+            if (std::isfinite(v)) row << ",\"" << k << "\":" << v;
+        }
+        if (interval>0 && (epoch==0 || (epoch+1)%interval==0 || steps>=budget)) {
+            auto video = dir/"media"/"videos"/("self_play_"+std::to_string(steps)+".mp4");
+            std::filesystem::create_directories(video.parent_path());
+            auto sp = evaluate(policy,env,device,video.string());
+            row << ",\"eval/sp_mean_collisions_per_agent\":" << sp.collisions_per_agent/std::max(1.f,sp.n)
+                << ",\"eval/sp_mean_did_collide\":" << sp.collision_rate/std::max(1.f,sp.n)
+                << ",\"eval/sp_score\":" << sp.score/std::max(1.f,sp.n)
+                << ",\"eval/sp_num_agents\":" << sp.n/4;
+            if (std::filesystem::exists(video) && std::filesystem::file_size(video)) {
+                row << ",\"render/self_play\":{\"_type\":\"video-file\",\"path\":\"media/videos/"
+                    << video.filename().string() << "\",\"caption\":\"Self-play epoch " << epoch+1
+                    << "\",\"size\":" << std::filesystem::file_size(video) << "}";
+            }
             auto e = evaluate(policy,env,device);
             row << ",\"eval/carla_collision_rate\":" << e.collision_rate/std::max(1.f,e.n)
                 << ",\"eval/carla_offroad_rate\":" << e.offroad_rate/std::max(1.f,e.n)
@@ -281,6 +392,7 @@ int main(int argc, char **argv) {
         }
         row << "}";
         history << row.str() << std::endl;
+        if (getenv("DRIVE_WANDB_STREAM")) std::cout << dir.string() << '\t';
         std::cout << row.str() << std::endl;
         if ((epoch+1)%500==0 || steps>=budget) {
             torch::serialize::OutputArchive archive;

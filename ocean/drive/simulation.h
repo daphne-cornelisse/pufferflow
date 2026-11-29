@@ -458,6 +458,7 @@ struct Drive {
     int goal_behavior;
     float goal_target_distance;
     char *ini_file;
+    const char *record_path;
     char scenario_id[16];
     int collision_behavior;
     int offroad_behavior;
@@ -3665,7 +3666,7 @@ void stop_recorder(Client *client) {
     }
 }
 
-void start_recorder(Client *client, const char *scenario_id, int width, int height) {
+void start_recorder(Client *client, const char *filename, int width, int height) {
     stop_recorder(client);
 
     if (pipe(client->recorder_pipefd) == -1) {
@@ -3676,8 +3677,7 @@ void start_recorder(Client *client, const char *scenario_id, int width, int heig
     char size_str[64];
     snprintf(size_str, sizeof(size_str), "%dx%d", width, height);
 
-    char filename[256];
-    snprintf(filename, sizeof(filename), "%s.mp4", scenario_id);
+
 
     client->recorder_pid = fork();
     if (client->recorder_pid == -1) {
@@ -5076,7 +5076,7 @@ void c_render(Drive *env, int view_mode, int draw_traces) {
     }
 
     if (env->render_mode == RENDER_HEADLESS && client->recorder_pid <= 0) {
-        start_recorder(client, env->scenario_id, (int)client->width, (int)client->height);
+        start_recorder(client, env->record_path, (int)client->width, (int)client->height);
     }
 
     if (env->render_mode == RENDER_HEADLESS) { // Headless rendering via ffmpeg
