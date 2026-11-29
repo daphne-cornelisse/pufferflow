@@ -137,6 +137,29 @@ if [ -n "${NVCC_EXTRA:-}" ]; then
 fi
 SRC_FILE=""
 
+if [ "$ENV" = drive ]; then
+    mkdir -p build
+    ${CC:-cc} -std=gnu11 -O3 -I. -Isrc "${INCLUDES[@]}" -c ocean/drive/drive.c -o build/drive_sim.o
+    EXTRA_SRC=build/drive_sim.o
+    if [ "${MODE:-native}" = native ]; then
+        : "${LIBTORCH:?Set LIBTORCH to the LibTorch distribution directory}"
+        DRIVE_CUDA=()
+        if [ -e "$LIBTORCH/lib/libtorch_cuda.so" ]; then
+            nvcc -std=c++17 -O3 -arch="${NVCC_ARCH:-native}" \
+                -I"$LIBTORCH/include" -I"$LIBTORCH/include/torch/csrc/api/include" \
+                -c ocean/drive/encoder.cu -o build/drive_encoder.o
+            CUDART=$(ldd "$LIBTORCH/lib/libtorch_cuda.so" | awk '/libcudart.so/ {print $3; exit}')
+            DRIVE_CUDA=(-DDRIVE_FUSED_CUDA build/drive_encoder.o -ltorch_cuda -lc10_cuda "$CUDART" "-Wl,-rpath,$(dirname "$CUDART")")
+        fi
+        "${CXX:-clang++}" -std=c++17 -O2 -fopenmp -I. -Isrc "${INCLUDES[@]}" \
+            -isystem "$LIBTORCH/include" -isystem "$LIBTORCH/include/torch/csrc/api/include" \
+            ocean/drive/train.cpp "$EXTRA_SRC" "$RAYLIB_A" -L"$LIBTORCH/lib" \
+            -Wl,-rpath,"$LIBTORCH/lib" -Wl,--no-as-needed -ltorch -ltorch_cpu -lc10 "${DRIVE_CUDA[@]}" \
+            -lpthread -ldl -lm -o "${OUT:-puffer}"
+        exit 0
+    fi
+fi
+
 if [ "$ENV" = "clifford" ]; then
     EXTRA_CFLAGS+=(-DCLIFFORD_USE_SHORTCUT_GATES="${CLIFFORD_USE_SHORTCUT_GATES:-0}")
     EXTRA_CFLAGS+=(-DCLIFFORD_PAIR_ONEHOT="${CLIFFORD_PAIR_ONEHOT:-0}")

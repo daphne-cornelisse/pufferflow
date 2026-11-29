@@ -197,3 +197,13 @@ resources/trailer/shots/*.mp4
 .refactor-snapshots/
 
 vendor/fast-nle/
+
+# Drive's local dataset mirrors PufferDrive. Ship the four training towns.
+/data/*
+!/data/carla/
+/data/carla/*
+!/data/carla/binaries/
+!/data/carla/binaries/map_*.bin
+/drive
+/puffer
+/logs/
