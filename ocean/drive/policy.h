@@ -85,8 +85,20 @@ struct DrivePolicy : nn::Module {
         return torch::relu(projection(torch::gelu(torch::cat(pools, 1))));
     }
 
-    std::tuple<Tensor, Tensor, State> forward(Tensor obs, std::optional<State> state = {}) {
+    std::tuple<Tensor, Tensor, State> forward(Tensor obs, std::optional<State> state = {}, Tensor done = {}) {
         auto x = encode(obs.flatten(0, 1)).reshape({obs.size(0), obs.size(1), 256});
+        if (done.defined()) {
+            std::vector<Tensor> outputs;
+            for (int t=0;t<x.size(1);t++) {
+                auto keep=(1-done.select(1,t)).view({1,-1,1});
+                State initial{std::get<0>(*state)*keep,std::get<1>(*state)*keep};
+                auto [out,next]=lstm->forward(x.narrow(1,t,1),initial);
+                outputs.push_back(out);
+                state=next;
+            }
+            auto hidden=torch::cat(outputs,1);
+            return {actor(hidden),critic(hidden).squeeze(-1),*state};
+        }
         auto [hidden, next] = lstm->forward(x, state);
         return {actor(hidden), critic(hidden).squeeze(-1), next};
     }

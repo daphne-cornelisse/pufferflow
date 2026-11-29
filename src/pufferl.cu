@@ -272,6 +272,7 @@ void alloc_create(Allocator* alloc) {
 
 // Algo + sweeps only depend on basic tensor types and utilities
 #include "algo.cu"
+#ifndef PUFFER_ALGO_ONLY
 #include "protein.cu"
 
 typedef struct {
@@ -3247,3 +3248,5 @@ int main(int argc, char** argv) {
     return 0;
 }
 #endif
+
+#endif // PUFFER_ALGO_ONLY

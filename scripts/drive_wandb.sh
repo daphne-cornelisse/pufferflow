@@ -28,7 +28,7 @@ if [[ -n ${WANDB_API_KEY:-} ]]; then
 fi
 # Keep swept values queryable on each W&B trial.
 config=$(printf '%s\n' "${args[@]}" | jq -Rsc '
-    split("\n") | map(select(test("^--((train|env|vec|policy)\\.[^=]+|sweep\\.(metric|goal))=")) |
+    split("\n") | map(select(test("^--((train|env|vec|policy|curriculum)\\.[^=]+|sweep\\.(metric|goal))=")) |
     capture("^--(?<key>[^=]+)=(?<val>.*)$") |
     {key:.key,value:{value:(.val | tonumber? // .)}}) | from_entries')
 mutation='mutation Upsert($config:JSONString,$name:String!,$model:String!,$entity:String,$group:String,$display:String,$tags:[String!]){upsertBucket(input:{config:$config,name:$name,modelName:$model,entityName:$entity,groupName:$group,displayName:$display,tags:$tags}){bucket{project{name entity{name}}}}}'
