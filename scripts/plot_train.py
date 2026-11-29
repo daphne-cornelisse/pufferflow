@@ -3,7 +3,7 @@
 
 Reads finished run logs written by ./puffer. [metrics] holds the binned
 episode return, episode length, PPO losses, collision rate,
-completion rate, and advantage variance.
+completion rate, and scene coverage.
 
     python scripts/plot_train.py logs/drive -o logs/drive/train.png
     python scripts/plot_train.py logs/drive --watch --every 2
@@ -34,7 +34,13 @@ CURVES = (
     ("env/episode_length", "episode length"),
 )
 
-# Bottom row, beside advantage variance.
+# Bottom-left panel. env/scenes_seen is the share of the catalog
+# loaded so far, in percent.
+COVER = (
+    ("env/scenes_seen", "scene coverage"),
+)
+
+# Bottom row, beside scene coverage.
 RATES = (
     ("env/collision_rate", "collision rate"),
     ("env/completion_rate", "completion rate"),
@@ -93,23 +99,19 @@ def load_runs(log_dir):
         except ValueError:
             anchor_coef = None
         series = {}
-        for key, _label in CURVES + RATES:
+        for key, _label in CURVES + RATES + COVER:
             vals = as_floats(metrics.get(key))
             if len(vals) == len(steps):
                 series[key] = vals
             elif vals:
                 n = min(len(vals), len(steps))
                 series[key] = vals[:n]
-        adv = sections.get("advantage", {})
-        adv_steps = as_floats(adv.get("step"))
         runs.append({
             "id": run_id,
             "anchor_coef": anchor_coef,
             "path": path,
             "steps": np.asarray(steps, dtype=float),
             "series": series,
-            "adv_steps": np.asarray(adv_steps, dtype=float),
-            "adv_var": np.asarray(as_floats(adv.get("var")), dtype=float),
             "mtime": path.stat().st_mtime,
         })
     return runs
@@ -126,9 +128,13 @@ def is_unreg(run):
 
 
 def run_label(run):
+    rid = run["id"]
+    parts = rid.split("_")
+    if len(parts) >= 3 and parts[0] == "sweep" and parts[-1].isdigit():
+        return str(int(parts[-1]))
     coef = run.get("anchor_coef")
     if coef is None:
-        return run["id"]
+        return rid
     if is_unreg(run):
         return "unreg"
     return f"{coef:g}"
@@ -155,7 +161,7 @@ def draw(runs, out):
     fig = plt.figure(figsize=(12, 13.4), dpi=100)
     gs = fig.add_gridspec(4, 3, hspace=0.55, wspace=0.35)
     axes = [fig.add_subplot(gs[i, j]) for i in range(3) for j in range(3)]
-    var_ax = fig.add_subplot(gs[3, 0])
+    cover_ax = fig.add_subplot(gs[3, 0])
     rate_axes = [fig.add_subplot(gs[3, 1]), fig.add_subplot(gs[3, 2])]
 
     for ax, (key, label) in zip(axes, CURVES):
@@ -178,21 +184,27 @@ def draw(runs, out):
         else:
             ax.set_axis_off()
 
+    cover_key, cover_label = COVER[0]
+    drew_cover = False
     for run, color in zip(runs, colors):
-        xs, ys = align(run["adv_steps"], run["adv_var"])
-        if len(xs) == 0:
-            vals = run["series"].get("adv/var")
-            if vals is None:
-                continue
-            xs, ys = align(run["steps"], vals)
+        vals = run["series"].get(cover_key)
+        if not vals:
+            continue
+        xs, ys = align(run["steps"], vals)
         if len(xs) == 0:
             continue
-        var_ax.plot(xs, ys, color=color, lw=1.4)
-    var_ax.set_title("advantage variance")
-    var_ax.set_xlabel("steps")
-    var_ax.ticklabel_format(axis="x", style="sci", scilimits=(0, 0))
-    var_ax.grid(True, alpha=0.3)
-    sns.despine(ax=var_ax)
+        cover_ax.plot(xs, ys, color=color, lw=1.4)
+        drew_cover = True
+    cover_ax.set_title(cover_label)
+    cover_ax.set_xlabel("steps")
+    cover_ax.set_ylabel("percent")
+    cover_ax.ticklabel_format(axis="x", style="sci", scilimits=(0, 0))
+    cover_ax.grid(True, alpha=0.3)
+    if drew_cover:
+        cover_ax.set_ylim(-3, 103)
+        sns.despine(ax=cover_ax)
+    else:
+        cover_ax.set_axis_off()
 
     for ax, (key, label) in zip(rate_axes, RATES):
         drew = False

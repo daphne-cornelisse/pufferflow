@@ -1778,6 +1778,8 @@ def main():
         (ROOT / "logs" / "i24_sweep").resolve(),
         (ROOT / "logs" / "mixed_big").resolve(),
         (ROOT / "logs" / "mixed_big" / "drive").resolve(),
+        (ROOT / "logs" / "mixed_big_sweep").resolve(),
+        (ROOT / "logs" / "mixed_big_sweep" / "drive").resolve(),
     )
     if out.parent.resolve() not in allowed:
         out = ROOT / "logs" / "drive" / out.name

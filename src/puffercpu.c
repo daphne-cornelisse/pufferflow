@@ -579,57 +579,44 @@ typedef struct PufferNet {
 #define DRIVE_ROAD_CLASSES (DRIVEWAY - ROAD_LANE + 1)
 #define DRIVE_ROAD_IN (DRIVE_ROAD_CONT + DRIVE_ROAD_CLASSES)
 
-#define DRIVE_ATTN_Q 4
-#define DRIVE_ATTN_HEADS 4
+#define DRIVE_D 64
+#define DRIVE_HEADS 4
+#define DRIVE_HEAD_DIM (DRIVE_D / DRIVE_HEADS)
+#define DRIVE_MASK_FILL (-1.0e4f)
+#define DRIVE_OFF_ATTN (5 * DRIVE_D + 2)
+#define DRIVE_CAT (6 * DRIVE_D + 2)
+#define DRIVE_CAT_PAD (((DRIVE_CAT) + 7) & ~7)
 
 struct DriveEnc {
     int hidden;
     int batch;
-    float* ego_w1; float* ego_b1; float* ego_g; float* ego_be;
-    float* ego_w2; float* ego_b2;
-    float* part_w1; float* part_b1; float* part_g; float* part_be;
-    float* part_w2; float* part_b2;
-    float* road_w1; float* road_b1; float* road_g; float* road_be;
-    float* road_w2; float* road_b2;
-    float* q_lat; float* wq; float* bq; float* wk; float* bk;
-    float* wv; float* bv; float* wo; float* bo;
-    float* attn_g; float* attn_be; float* fc_w; float* fc_b;
-    float* qproj;
-    float* scratch;
+    float* ego_w; float* ego_b; float* ego_g; float* ego_be;
+    float* part_w; float* part_b; float* part_g; float* part_be;
+    float* road_w; float* road_b; float* road_g; float* road_be;
+    float* fc_w; float* fc_b; float* fc_g; float* fc_be;
 };
 
 static int drive_align8(int n) {
     return (n + 7) & ~7;
 }
 
-static int drive_tower_nfloats(int n, int H, int feat) {
-    n = drive_align8(n + H * feat);
-    n = drive_align8(n + H);
-    n = drive_align8(n + H);
-    n = drive_align8(n + H);
-    n = drive_align8(n + H * H);
-    n = drive_align8(n + H);
+static int drive_mlp_nfloats(int n, int width, int feat) {
+    n = drive_align8(n + width * feat);
+    n = drive_align8(n + width);
+    n = drive_align8(n + width);
+    n = drive_align8(n + width);
     return n;
 }
 
 static int drive_encoder_nfloats(int H) {
     int n = 0;
-    int Q = DRIVE_ATTN_Q;
-    n = drive_tower_nfloats(n, H, EGO_FEATURES);
-    n = drive_tower_nfloats(n, H, PARTNER_FEATURES);
-    n = drive_tower_nfloats(n, H, DRIVE_ROAD_IN);
-    n = drive_align8(n + Q * H);
-    n = drive_align8(n + H * H);
-    n = drive_align8(n + H);
-    n = drive_align8(n + H * H);
-    n = drive_align8(n + H);
-    n = drive_align8(n + H * H);
-    n = drive_align8(n + H);
-    n = drive_align8(n + H * H);
+    int D = DRIVE_D;
+    n = drive_mlp_nfloats(n, D, EGO_FEATURES);
+    n = drive_mlp_nfloats(n, D, PARTNER_FEATURES);
+    n = drive_mlp_nfloats(n, D, DRIVE_ROAD_IN);
+    n = drive_align8(n + H * DRIVE_CAT_PAD);
     n = drive_align8(n + H);
     n = drive_align8(n + H);
-    n = drive_align8(n + H);
-    n = drive_align8(n + H * Q * H);
     n = drive_align8(n + H);
     return n;
 }
@@ -638,99 +625,43 @@ static float* drive_take(Weights* w, int n) {
     return get_weights_aligned(w, n);
 }
 
-static void drive_load_tower(Weights* w, int H, int feat,
-        float** w1, float** b1, float** g, float** be,
-        float** w2, float** b2) {
-    *w1 = drive_take(w, H * feat);
-    *b1 = drive_take(w, H);
-    *g = drive_take(w, H);
-    *be = drive_take(w, H);
-    *w2 = drive_take(w, H * H);
-    *b2 = drive_take(w, H);
+static void drive_load_mlp(Weights* w, int width, int feat,
+        float** wt, float** b, float** g, float** be) {
+    *wt = drive_take(w, width * feat);
+    *b = drive_take(w, width);
+    *g = drive_take(w, width);
+    *be = drive_take(w, width);
 }
 
 static DriveEnc* drive_enc_load(Weights* w, int batch, int H) {
     DriveEnc* d = calloc(1, sizeof(DriveEnc));
+    int D = DRIVE_D;
     d->hidden = H;
     d->batch = batch;
-    drive_load_tower(w, H, EGO_FEATURES,
-        &d->ego_w1, &d->ego_b1, &d->ego_g, &d->ego_be,
-        &d->ego_w2, &d->ego_b2);
-    drive_load_tower(w, H, PARTNER_FEATURES,
-        &d->part_w1, &d->part_b1, &d->part_g, &d->part_be,
-        &d->part_w2, &d->part_b2);
-    drive_load_tower(w, H, DRIVE_ROAD_IN,
-        &d->road_w1, &d->road_b1, &d->road_g, &d->road_be,
-        &d->road_w2, &d->road_b2);
-    d->q_lat = drive_take(w, DRIVE_ATTN_Q * H);
-    d->wq = drive_take(w, H * H);
-    d->bq = drive_take(w, H);
-    d->wk = drive_take(w, H * H);
-    d->bk = drive_take(w, H);
-    d->wv = drive_take(w, H * H);
-    d->bv = drive_take(w, H);
-    d->wo = drive_take(w, H * H);
-    d->bo = drive_take(w, H);
-    d->attn_g = drive_take(w, H);
-    d->attn_be = drive_take(w, H);
-    d->fc_w = drive_take(w, H * DRIVE_ATTN_Q * H);
+    drive_load_mlp(w, D, EGO_FEATURES,
+        &d->ego_w, &d->ego_b, &d->ego_g, &d->ego_be);
+    drive_load_mlp(w, D, PARTNER_FEATURES,
+        &d->part_w, &d->part_b, &d->part_g, &d->part_be);
+    drive_load_mlp(w, D, DRIVE_ROAD_IN,
+        &d->road_w, &d->road_b, &d->road_g, &d->road_be);
+    d->fc_w = drive_take(w, H * DRIVE_CAT_PAD);
     d->fc_b = drive_take(w, H);
-    d->qproj = calloc((size_t)DRIVE_ATTN_Q * H, sizeof(float));
-    int S = 1 + MAX_ROAD_SEGMENT_OBSERVATIONS + MAX_AGENTS;
-    int stride = (3 + 2 * S + 2 * DRIVE_ATTN_Q) * H + S;
-    d->scratch = calloc((size_t)batch * (size_t)stride, sizeof(float));
+    d->fc_g = drive_take(w, H);
+    d->fc_be = drive_take(w, H);
     return d;
 }
 
-static void drive_token(float* h2, const float* x, int F,
-        const float* w1, const float* b1, const float* g, const float* be,
-        const float* w2, const float* b2, float* h1, float* ln, int H) {
-    for (int o = 0; o < H; o++) {
-        const float* wr = w1 + (size_t)o * F;
-        float sum = b1[o];
-        for (int i = 0; i < F; i++) {
+static void drive_linear(float* y, const float* x, const float* w,
+        const float* b, int In, int Out) {
+    int o;
+    int i;
+    for (o = 0; o < Out; o++) {
+        const float* wr = w + (size_t)o * In;
+        float sum = b[o];
+        for (i = 0; i < In; i++) {
             sum += x[i] * wr[i];
         }
-        h1[o] = sum;
-    }
-    float mean = 0.0f;
-    for (int i = 0; i < H; i++) {
-        mean += h1[i];
-    }
-    mean /= (float)H;
-    float var = 0.0f;
-    for (int i = 0; i < H; i++) {
-        float d = h1[i] - mean;
-        var += d * d;
-    }
-    var /= (float)H;
-    float inv = 1.0f / sqrtf(var + 1.0e-5f);
-    for (int i = 0; i < H; i++) {
-        float v = (h1[i] - mean) * inv * g[i] + be[i];
-        // Exact GELU, same as drive_gelu_kernel. The second linear
-        // reads this activation, not the layer-norm output.
-        float cdf = 0.5f * (1.0f + erff(v * 0.7071067811865476f));
-        ln[i] = v * cdf;
-    }
-    for (int o = 0; o < H; o++) {
-        const float* wr = w2 + (size_t)o * H;
-        float sum = b2[o];
-        for (int i = 0; i < H; i++) {
-            sum += ln[i] * wr[i];
-        }
-        h2[o] = sum;
-    }
-}
-
-static void drive_project(float* y, const float* x, const float* w,
-        const float* b, int K, int N) {
-    for (int n = 0; n < N; n++) {
-        const float* wr = w + (size_t)n * K;
-        float sum = b[n];
-        for (int k = 0; k < K; k++) {
-            sum += x[k] * wr[k];
-        }
-        y[n] = sum;
+        y[o] = sum;
     }
 }
 
@@ -754,134 +685,203 @@ static void drive_ln_vec(float* y, const float* x, const float* g,
     }
 }
 
-// One token into K[s], V[s]. Padding is a real key, same as the CUDA path.
-static void drive_kv_token(DriveEnc* d, float* K, float* V, int s,
-        const float* x, int F, const float* w1, const float* b1,
-        const float* g, const float* be, const float* w2, const float* b2,
-        float* h1, float* ln, float* h2) {
-    int H = d->hidden;
-    drive_token(h2, x, F, w1, b1, g, be, w2, b2, h1, ln, H);
-    drive_project(K + (size_t)s * H, h2, d->wk, d->bk, H, H);
-    drive_project(V + (size_t)s * H, h2, d->wv, d->bv, H, H);
+static int drive_slot_valid(const float* raw, int feat) {
+    int k;
+    for (k = 0; k < feat; k++) {
+        if (raw[k] != 0.0f) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
-static void drive_kv_slots(DriveEnc* d, float* K, float* V, int* s,
-        const float* row, int off, int slots, int raw, int one_hot,
-        const float* w1, const float* b1, const float* g, const float* be,
-        const float* w2, const float* b2, float* h1, float* ln, float* h2) {
-    int n;
-    for (n = 0; n < slots; n++) {
-        const float* rawf = row + off + n * raw;
-        float feat[16];
-        const float* x = rawf;
-        int F = raw;
-        if (one_hot) {
-            int cls;
-            int k;
-            for (k = 0; k < DRIVE_ROAD_CONT; k++) {
-                feat[k] = rawf[k];
-            }
-            cls = (int)rawf[DRIVE_ROAD_CONT];
-            if (cls < 0) {
-                cls = 0;
-            }
-            if (cls >= DRIVE_ROAD_CLASSES) {
-                cls = DRIVE_ROAD_CLASSES - 1;
-            }
-            for (k = 0; k < DRIVE_ROAD_CLASSES; k++) {
-                feat[DRIVE_ROAD_CONT + k] = (k == cls) ? 1.0f : 0.0f;
-            }
-            x = feat;
-            F = DRIVE_ROAD_IN;
-        }
-        drive_kv_token(d, K, V, *s, x, F, w1, b1, g, be, w2, b2, h1, ln, h2);
-        *s += 1;
+static void drive_mlp_cpu(float* y, const float* x, int F,
+        const float* w, const float* b, const float* g, const float* be,
+        float* h, float* ln) {
+    int d;
+    drive_linear(h, x, w, b, F, DRIVE_D);
+    drive_ln_vec(ln, h, g, be, DRIVE_D);
+    for (d = 0; d < DRIVE_D; d++) {
+        y[d] = tanhf(ln[d]);
     }
 }
 
-// One car. y is the encoder output (H). sc is that car's scratch row.
-// qproj is already filled. Does not touch another car's state.
-static void drive_encode_row(DriveEnc* d, const float* row, float* y, float* sc) {
+static void drive_set_cpu(float* vmax, float* vmean, float* count,
+        const float emb[][DRIVE_D], const int* valid, int slots) {
+    int d;
+    int s;
+    int n = 0;
+    for (d = 0; d < DRIVE_D; d++) {
+        vmax[d] = DRIVE_MASK_FILL;
+        vmean[d] = 0.0f;
+    }
+    for (s = 0; s < slots; s++) {
+        if (!valid[s]) {
+            continue;
+        }
+        for (d = 0; d < DRIVE_D; d++) {
+            if (n == 0 || emb[s][d] > vmax[d]) {
+                vmax[d] = emb[s][d];
+            }
+            vmean[d] += emb[s][d];
+        }
+        n++;
+    }
+    if (n == 0) {
+        for (d = 0; d < DRIVE_D; d++) {
+            vmax[d] = DRIVE_MASK_FILL;
+            vmean[d] = 0.0f;
+        }
+    } else {
+        for (d = 0; d < DRIVE_D; d++) {
+            vmean[d] /= (float)n;
+        }
+    }
+    *count = (float)n / (float)slots;
+}
+
+static void drive_attn_cpu(float* out, const float* q,
+        const float road[][DRIVE_D], const int* road_ok,
+        const float part[][DRIVE_D], const int* part_ok) {
+    int kv = MAX_ROAD_SEGMENT_OBSERVATIONS + MAX_AGENTS;
+    int alive = 0;
+    int i;
+    int h;
+    int d;
+    float scale = 1.0f / sqrtf((float)DRIVE_HEAD_DIM);
+    float scores[4][MAX_ROAD_SEGMENT_OBSERVATIONS + MAX_AGENTS];
+    for (h = 0; h < DRIVE_D; h++) {
+        out[h] = 0.0f;
+    }
+    for (i = 0; i < kv; i++) {
+        const float* e;
+        int ok;
+        if (i < MAX_ROAD_SEGMENT_OBSERVATIONS) {
+            e = road[i];
+            ok = road_ok[i];
+        } else {
+            e = part[i - MAX_ROAD_SEGMENT_OBSERVATIONS];
+            ok = part_ok[i - MAX_ROAD_SEGMENT_OBSERVATIONS];
+        }
+        if (ok) {
+            alive = 1;
+        }
+        for (h = 0; h < DRIVE_HEADS; h++) {
+            float dot = 0.0f;
+            for (d = 0; d < DRIVE_HEAD_DIM; d++) {
+                int f = h * DRIVE_HEAD_DIM + d;
+                dot += q[f] * e[f];
+            }
+            scores[h][i] = ok ? dot * scale : DRIVE_MASK_FILL;
+        }
+    }
+    if (!alive) {
+        return;
+    }
+    for (h = 0; h < DRIVE_HEADS; h++) {
+        float m = scores[h][0];
+        float sum = 0.0f;
+        for (i = 1; i < kv; i++) {
+            if (scores[h][i] > m) {
+                m = scores[h][i];
+            }
+        }
+        for (i = 0; i < kv; i++) {
+            scores[h][i] = expf(scores[h][i] - m);
+            sum += scores[h][i];
+        }
+        for (i = 0; i < kv; i++) {
+            scores[h][i] /= sum;
+        }
+    }
+    for (d = 0; d < DRIVE_D; d++) {
+        int head = d / DRIVE_HEAD_DIM;
+        int hd = d - head * DRIVE_HEAD_DIM;
+        float acc = 0.0f;
+        for (i = 0; i < kv; i++) {
+            const float* e = (i < MAX_ROAD_SEGMENT_OBSERVATIONS)
+                ? road[i] : part[i - MAX_ROAD_SEGMENT_OBSERVATIONS];
+            acc += scores[head][i] * e[head * DRIVE_HEAD_DIM + hd];
+        }
+        out[d] = acc;
+    }
+}
+
+// One car. y is the encoder output (hidden).
+static void drive_encode_row(DriveEnc* d, const float* row, float* y) {
+    int D = DRIVE_D;
     int H = d->hidden;
-    int Q = DRIVE_ATTN_Q;
-    int S = 1 + MAX_ROAD_SEGMENT_OBSERVATIONS + MAX_AGENTS;
     int part_off = EGO_FEATURES;
     int road_off = EGO_FEATURES + PARTNER_FEATURES * MAX_AGENTS;
-    int head_dim = H / DRIVE_ATTN_HEADS;
-    float scale = 1.0f / sqrtf((float)head_dim);
-    float* h1 = sc;
-    float* ln = sc + H;
-    float* h2 = sc + 2 * H;
-    float* K = sc + 3 * H;
-    float* V = K + (size_t)S * H;
-    float* ctx = V + (size_t)S * H;
-    float* pre = ctx + (size_t)Q * H;
-    float* scores = pre + (size_t)Q * H;
-    int s = 0;
-    int h;
-    int head;
-    drive_kv_slots(d, K, V, &s, row, 0, 1, EGO_FEATURES, 0,
-        d->ego_w1, d->ego_b1, d->ego_g, d->ego_be,
-        d->ego_w2, d->ego_b2, h1, ln, h2);
-    drive_kv_slots(d, K, V, &s, row, road_off,
-        MAX_ROAD_SEGMENT_OBSERVATIONS, ROAD_FEATURES, 1,
-        d->road_w1, d->road_b1, d->road_g, d->road_be,
-        d->road_w2, d->road_b2, h1, ln, h2);
-    drive_kv_slots(d, K, V, &s, row, part_off, MAX_AGENTS,
-        PARTNER_FEATURES, 0,
-        d->part_w1, d->part_b1, d->part_g, d->part_be,
-        d->part_w2, d->part_b2, h1, ln, h2);
-    for (h = 0; h < Q * H; h++) {
-        ctx[h] = 0.0f;
-    }
-    for (head = 0; head < DRIVE_ATTN_HEADS; head++) {
-        int h0 = head * head_dim;
-        for (int q = 0; q < Q; q++) {
-            float m;
-            float sum = 0.0f;
-            int t;
-            int i;
-            for (t = 0; t < S; t++) {
-                float dot = 0.0f;
-                for (i = 0; i < head_dim; i++) {
-                    dot += d->qproj[q * H + h0 + i] * K[t * H + h0 + i];
-                }
-                scores[t] = dot * scale;
-            }
-            m = scores[0];
-            for (t = 1; t < S; t++) {
-                if (scores[t] > m) {
-                    m = scores[t];
-                }
-            }
-            for (t = 0; t < S; t++) {
-                scores[t] = expf(scores[t] - m);
-                sum += scores[t];
-            }
-            for (t = 0; t < S; t++) {
-                scores[t] /= sum;
-            }
-            for (i = 0; i < head_dim; i++) {
-                float acc = 0.0f;
-                for (t = 0; t < S; t++) {
-                    acc += scores[t] * V[t * H + h0 + i];
-                }
-                ctx[q * H + h0 + i] = acc;
-            }
+    float h[DRIVE_D];
+    float ln[DRIVE_D];
+    float ego[DRIVE_D];
+    float attn[DRIVE_D];
+    float rmax[DRIVE_D];
+    float rmean[DRIVE_D];
+    float pmax[DRIVE_D];
+    float pmean[DRIVE_D];
+    float road[MAX_ROAD_SEGMENT_OBSERVATIONS][DRIVE_D];
+    float part[MAX_AGENTS][DRIVE_D];
+    int road_ok[MAX_ROAD_SEGMENT_OBSERVATIONS];
+    int part_ok[MAX_AGENTS];
+    float feat[16];
+    float cat[DRIVE_CAT_PAD];
+    float lin[4096];
+    float nrm[4096];
+    float rcount;
+    float pcount;
+    int n;
+    int k;
+    assert(H <= 4096);
+    drive_mlp_cpu(ego, row, EGO_FEATURES,
+        d->ego_w, d->ego_b, d->ego_g, d->ego_be, h, ln);
+    for (n = 0; n < MAX_ROAD_SEGMENT_OBSERVATIONS; n++) {
+        const float* raw = row + road_off + n * ROAD_FEATURES;
+        int cls = (int)raw[DRIVE_ROAD_CONT];
+        road_ok[n] = drive_slot_valid(raw, ROAD_FEATURES);
+        if (cls < 0) {
+            cls = 0;
         }
-    }
-    for (int q = 0; q < Q; q++) {
-        drive_project(pre + (size_t)q * H, ctx + (size_t)q * H,
-            d->wo, d->bo, H, H);
-        for (h = 0; h < H; h++) {
-            pre[q * H + h] += d->q_lat[q * H + h];
+        if (cls >= DRIVE_ROAD_CLASSES) {
+            cls = DRIVE_ROAD_CLASSES - 1;
         }
-        drive_ln_vec(ctx + (size_t)q * H, pre + (size_t)q * H,
-            d->attn_g, d->attn_be, H);
+        for (k = 0; k < DRIVE_ROAD_CONT; k++) {
+            feat[k] = raw[k];
+        }
+        for (k = 0; k < DRIVE_ROAD_CLASSES; k++) {
+            feat[DRIVE_ROAD_CONT + k] = (k == cls) ? 1.0f : 0.0f;
+        }
+        drive_mlp_cpu(road[n], feat, DRIVE_ROAD_IN,
+            d->road_w, d->road_b, d->road_g, d->road_be, h, ln);
     }
-    drive_project(y, ctx, d->fc_w, d->fc_b, Q * H, H);
-    for (h = 0; h < H; h++) {
-        y[h] = tanhf(y[h]);
+    for (n = 0; n < MAX_AGENTS; n++) {
+        const float* raw = row + part_off + n * PARTNER_FEATURES;
+        part_ok[n] = drive_slot_valid(raw, PARTNER_FEATURES);
+        drive_mlp_cpu(part[n], raw, PARTNER_FEATURES,
+            d->part_w, d->part_b, d->part_g, d->part_be, h, ln);
+    }
+    drive_set_cpu(rmax, rmean, &rcount, road, road_ok,
+        MAX_ROAD_SEGMENT_OBSERVATIONS);
+    drive_set_cpu(pmax, pmean, &pcount, part, part_ok, MAX_AGENTS);
+    drive_attn_cpu(attn, ego, road, road_ok, part, part_ok);
+    for (k = 0; k < DRIVE_CAT_PAD; k++) {
+        cat[k] = 0.0f;
+    }
+    for (k = 0; k < D; k++) {
+        cat[k] = ego[k];
+        cat[D + k] = rmax[k];
+        cat[2 * D + k] = rmean[k];
+        cat[3 * D + 1 + k] = pmax[k];
+        cat[4 * D + 1 + k] = pmean[k];
+        cat[DRIVE_OFF_ATTN + k] = attn[k];
+    }
+    cat[3 * D] = rcount;
+    cat[5 * D + 1] = pcount;
+    drive_linear(lin, cat, d->fc_w, d->fc_b, DRIVE_CAT_PAD, H);
+    drive_ln_vec(nrm, lin, d->fc_g, d->fc_be, H);
+    for (k = 0; k < H; k++) {
+        y[k] = tanhf(nrm[k]);
     }
 }
 
@@ -889,21 +889,10 @@ static void drive_encode(PufferNet* net, float* obs) {
     DriveEnc* d = net->drive;
     int B = d->batch;
     int H = d->hidden;
-    int Q = DRIVE_ATTN_Q;
-    int S = 1 + MAX_ROAD_SEGMENT_OBSERVATIONS + MAX_AGENTS;
-    int stride = (3 + 2 * S + 2 * Q) * H + S;
-    int q;
-    for (q = 0; q < Q; q++) {
-        drive_project(d->qproj + (size_t)q * H, d->q_lat + (size_t)q * H,
-            d->wq, d->bq, H, H);
-    }
-#ifdef _OPENMP
-#pragma omp parallel for if (B >= 8) schedule(static)
-#endif
-    for (int b = 0; b < B; b++) {
+    int b;
+    for (b = 0; b < B; b++) {
         drive_encode_row(d, obs + (size_t)b * OBS_SIZE,
-            net->encoder->output + (size_t)b * H,
-            d->scratch + (size_t)b * stride);
+            net->encoder->output + (size_t)b * H);
     }
 }
 #endif
@@ -987,24 +976,13 @@ static float puffernet_value(PufferNet* net, const float* obs, int agent) {
     DriveEnc* d = net->drive;
     MinGRU* g = net->mingru;
     int H = d->hidden;
-    int Q = DRIVE_ATTN_Q;
-    int S = 1 + MAX_ROAD_SEGMENT_OBSERVATIONS + MAX_AGENTS;
-    int stride = (3 + 2 * S + 2 * Q) * H + S;
-    static float* scratch = NULL;
-    static int scratch_n = 0;
     static float* hid = NULL;
     static float* nxt = NULL;
     static float* combined = NULL;
     static int hid_n = 0;
-    int q;
     int l;
     assert(agent >= 0 && agent < d->batch);
     assert(H == g->hidden_size);
-    if (scratch_n < stride) {
-        scratch = (float*)realloc(scratch, (size_t)stride * sizeof(float));
-        assert(scratch);
-        scratch_n = stride;
-    }
     if (hid_n < 3 * H) {
         hid = (float*)realloc(hid, (size_t)H * sizeof(float));
         nxt = (float*)realloc(nxt, (size_t)H * sizeof(float));
@@ -1012,11 +990,7 @@ static float puffernet_value(PufferNet* net, const float* obs, int agent) {
         assert(hid && nxt && combined);
         hid_n = 3 * H;
     }
-    for (q = 0; q < Q; q++) {
-        drive_project(d->qproj + (size_t)q * H, d->q_lat + (size_t)q * H,
-            d->wq, d->bq, H, H);
-    }
-    drive_encode_row(d, obs, hid, scratch);
+    drive_encode_row(d, obs, hid);
     for (l = 0; l < g->num_layers; l++) {
         Linear* proj = g->proj[l];
         int Id = proj->input_dim;
@@ -1067,8 +1041,6 @@ void free_puffernet(PufferNet* net) {
     free(net->obs);
 #ifdef PUFFER_DRIVE
     if (net->drive) {
-        free(net->drive->scratch);
-        free(net->drive->qproj);
         free(net->drive);
     }
 #endif
@@ -1345,25 +1317,126 @@ static void vis_rebind(Drive* env) {
     }
 }
 
-// Logged datasets with more than one map. New scene loads the next file.
-static void vis_next_map(Drive* env) {
+static int vis_nmaps(Drive* env) {
     DictItem* item = dict_find(env->cfg, "num_maps");
-    int nmaps = 1;
-    int id;
+    if (item && item->value > 1.0) {
+        return (int)item->value;
+    }
+    return 1;
+}
+
+// mixed_big order: Waymo 0..9999, I24 10000..10002, CARLA 10003..10006.
+static int vis_family(int map, int nmaps, int* lo, int* hi) {
+    if (nmaps > 10003 && map >= 10003) {
+        *lo = 10003;
+        *hi = nmaps < 10007 ? nmaps : 10007;
+        return 2;
+    }
+    if (nmaps > 10000 && map >= 10000) {
+        *lo = 10000;
+        *hi = nmaps < 10003 ? nmaps : 10003;
+        return 1;
+    }
+    *lo = 0;
+    *hi = nmaps < 10000 ? nmaps : 10000;
+    if (*hi < 1) {
+        *hi = 1;
+    }
+    return 0;
+}
+
+static const char* vis_kind(int map, int nmaps) {
+    int lo;
+    int hi;
+    int fam = vis_family(map, nmaps, &lo, &hi);
+    if (fam == 2) {
+        static const char* towns[] = {
+            "Town01", "Town02", "Town06", "Town10HD"
+        };
+        int i = map - 10003;
+        if (i >= 0 && i < 4) {
+            return towns[i];
+        }
+        return "CARLA";
+    }
+    if (fam == 1) {
+        return "I24";
+    }
+    return "Waymo";
+}
+
+static int vis_last[3] = {0, 10000, 10003};
+
+static void vis_goto(Drive* env, int id);
+static void vis_next_map(Drive* env);
+
+static Rectangle vis_btn(int i) {
+    return (Rectangle){16.0f + (float)i * 92.0f, 16.0f, 86.0f, 26.0f};
+}
+
+static int vis_hot(Drive* env) {
+    Vector2 mouse;
+    int i;
+    if (!env->client || !IsWindowReady()) {
+        return 0;
+    }
+    mouse = GetMousePosition();
+    for (i = 0; i < 5; i++) {
+        if (CheckCollisionPointRec(mouse, vis_btn(i))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void vis_hud(Drive* env) {
+    static const char* labels[] = {
+        "Waymo", "I24", "CARLA", "Prev", "Next"
+    };
+    int nmaps = vis_nmaps(env);
+    int lo;
+    int hi;
+    int fam = vis_family(env->map_id, nmaps, &lo, &hi);
+    int i;
+    char line[128];
+    if (!env->client) {
+        return;
+    }
+    for (i = 0; i < 5; i++) {
+        Rectangle r = vis_btn(i);
+        int on = (i < 3 && i == fam);
+        Vector2 mouse = GetMousePosition();
+        int hot = CheckCollisionPointRec(mouse, r);
+        DrawRectangleRec(r, on ? (Color){32, 96, 64, 230} : CARD);
+        DrawRectangleLinesEx(r, 1.0f, LINE);
+        DrawText(labels[i], (int)r.x + 8, (int)r.y + 6, 16,
+            hot || on ? INK : MUTED);
+    }
+    snprintf(line, sizeof(line), "%s   map %d",
+        vis_kind(env->map_id, nmaps), env->map_id);
+    DrawText(line, 16, 48, 18, INK);
+}
+
+static void vis_goto(Drive* env, int id) {
+    int nmaps = vis_nmaps(env);
+    int lo;
+    int hi;
+    int fam;
     Client* client;
     int follow;
     int paused;
     float span;
-    if (item && item->value > 1.0) {
-        nmaps = (int)item->value;
-    }
     if (nmaps < 2) {
         return;
     }
-    id = env->map_id + 1;
-    if (id >= nmaps) {
+    if (id < 0) {
         id = 0;
     }
+    if (id >= nmaps) {
+        id = nmaps - 1;
+    }
+    fam = vis_family(id, nmaps, &lo, &hi);
+    vis_last[fam] = id;
     dict_set(env->cfg, "map_id", (double)id);
     client = env->client;
     follow = env->sim_follow;
@@ -1377,19 +1450,107 @@ static void vis_next_map(Drive* env) {
     env->sim_follow = follow;
     env->sim_paused = paused;
     env->sim_scene = vis_next_map;
+    env->hud_extra = vis_hud;
+    env->ui_hot = vis_hot;
     vis_rebind(env);
     puf_reset(env);
     sim_frame_camera(env);
     if (IsWindowReady()) {
-        SetWindowTitle(TextFormat("Pufferflow  map %d", env->map_id));
+        SetWindowTitle(TextFormat("Pufferflow  %s  %d",
+            vis_kind(env->map_id, nmaps), env->map_id));
     }
     span = 0.0f;
     if (env->map_corners) {
         span = env->map_corners[2] - env->map_corners[0];
     }
-    printf("map %d  horizon %d  span %.0f m  %s\n",
-        env->map_id, env->episode_length, span, env->map_name);
+    printf("map %d  %s  horizon %d  span %.0f m  %s\n",
+        env->map_id, vis_kind(env->map_id, nmaps),
+        env->episode_length, span, env->map_name);
     fflush(stdout);
+}
+
+static void vis_step_family(Drive* env, int dir) {
+    int nmaps = vis_nmaps(env);
+    int lo;
+    int hi;
+    int id;
+    vis_family(env->map_id, nmaps, &lo, &hi);
+    id = env->map_id + dir;
+    if (id >= hi) {
+        id = lo;
+    }
+    if (id < lo) {
+        id = hi - 1;
+    }
+    vis_goto(env, id);
+}
+
+static void vis_jump_family(Drive* env, int fam) {
+    int nmaps = vis_nmaps(env);
+    int lo;
+    int hi;
+    int cur = vis_family(env->map_id, nmaps, &lo, &hi);
+    int id;
+    if (fam == cur) {
+        vis_step_family(env, 1);
+        return;
+    }
+    id = vis_last[fam];
+    if (fam == 1) {
+        lo = 10000;
+        hi = nmaps < 10003 ? nmaps : 10003;
+    } else if (fam == 2) {
+        lo = 10003;
+        hi = nmaps < 10007 ? nmaps : 10007;
+    } else {
+        lo = 0;
+        hi = nmaps < 10000 ? nmaps : 10000;
+    }
+    if (hi <= lo || lo >= nmaps) {
+        return;
+    }
+    if (id < lo || id >= hi) {
+        id = lo;
+    }
+    vis_goto(env, id);
+}
+
+static void vis_next_map(Drive* env) {
+    vis_step_family(env, 1);
+}
+
+static void vis_poll_maps(Drive* env) {
+    int i;
+    if (!env->sim_scene || !IsWindowReady()) {
+        return;
+    }
+    if (IsKeyPressed(KEY_ONE)) {
+        vis_jump_family(env, 0);
+    } else if (IsKeyPressed(KEY_TWO)) {
+        vis_jump_family(env, 1);
+    } else if (IsKeyPressed(KEY_THREE)) {
+        vis_jump_family(env, 2);
+    } else if (IsKeyPressed(KEY_RIGHT_BRACKET) || IsKeyPressed(KEY_N)) {
+        vis_step_family(env, 1);
+    } else if (IsKeyPressed(KEY_LEFT_BRACKET)) {
+        vis_step_family(env, -1);
+    }
+    if (!IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        return;
+    }
+    for (i = 0; i < 5; i++) {
+        if (!CheckCollisionPointRec(GetMousePosition(), vis_btn(i))) {
+            continue;
+        }
+        if (i < 3) {
+            vis_jump_family(env, i);
+        } else if (i == 3) {
+            vis_step_family(env, -1);
+        } else {
+            vis_step_family(env, 1);
+        }
+        return;
+    }
 }
 #endif
 
@@ -1777,6 +1938,8 @@ int main(int argc, char** argv) {
         }
         if (nmaps > 1) {
             env.sim_scene = vis_next_map;
+            env.hud_extra = vis_hud;
+            env.ui_hot = vis_hot;
         }
         printf("map %d  horizon %d  span %.0f m  %s\n",
             env.map_id, env.episode_length, span, env.map_name);
@@ -1877,6 +2040,11 @@ int main(int argc, char** argv) {
         int ticks = 1;
         if (!headless && !recording) {
             puf_sim_poll(&env);
+#ifdef PUFFER_DRIVE
+            if (env.sim_scene) {
+                vis_poll_maps(&env);
+            }
+#endif
 #ifdef PUF_HAS_SIM_CONTROL
             ticks = 0;
             if (!puf_sim_paused(&env)) {

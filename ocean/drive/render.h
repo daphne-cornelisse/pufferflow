@@ -1014,7 +1014,7 @@ static void sim_record_install(Client* client, int k) {
 
 // On a log map, follow a policy car that is still on the road. Once
 // those are gone, follow a log car so the sheet stays on the highway.
-// A recording follows three policy cars until each one arrives.
+// A recording follows one policy car, on a log or a sampled map.
 // The path starts over when the followed car changes.
 static void sim_choose_ego(Drive* env) {
     Client* client = env->client;
@@ -1024,7 +1024,7 @@ static void sim_choose_ego(Drive* env) {
     int seen = client->trace_stamp;
     int ready = client->trace_ready;
     int reset = ready && env->timestep < seen;
-    if (puf_record_enabled() && env->log_spawn) {
+    if (puf_record_enabled()) {
         if (client->record_n <= 0 || reset) {
             sim_record_pick(env);
         }

@@ -38,6 +38,9 @@ struct Log {
     float episode_length;
     float perf;
     float score;
+    // 1 if the first goal was reached with no collision or offroad
+    // before that arrival. Later goals do not change it.
+    float safe_goal;
     float jerk;
     float offroad_rate;
     float collision_rate;
@@ -70,6 +73,8 @@ typedef struct Entity {
     float goal_position_x;
     float goal_position_y;
     float goal_position_z;
+    float init_goal_x;
+    float init_goal_y;
     int collision_state;
     int offroad_state;
     float x;
@@ -84,6 +89,15 @@ typedef struct Entity {
     int valid;
     int reached_goal;
     int collided_before_goal;
+    // -1 until the first goal. PufferLib 5.0 then stops vehicle penalties.
+    int respawn_timestep;
+    int reached_goal_this_episode;
+    // Pose at episode start. A goal teleports back here. The goal stays.
+    float home_x;
+    float home_y;
+    float home_heading;
+    float home_vx;
+    float home_vy;
     int goals_sampled;
     int goals_completed;
     int goals_clean;
@@ -214,6 +228,9 @@ struct Env {
     float world_mean_x;
     float world_mean_y;
     float reward_goal;
+    // PufferLib 5.0. Both are 0: later goals and later vehicle hits pay nothing.
+    float reward_goal_post_respawn;
+    float reward_vehicle_collision_post_respawn;
     float reward_jerk;
     // Target and the band around it, in m/s.
     float target_speed;
@@ -291,6 +308,11 @@ struct Env {
     int goal_stop;
     // 1 samples another goal on arrival. 0 removes the car, including CARLA.
     int goal_resample;
+    // PufferDrive 2.0: -1 keeps goal_resample and goal_stop.
+    // 0 respawn, 1 generate_new_goals, 2 stop.
+    int goal_behavior;
+    // Meters. generate_new_goals picks the forward lane point nearest this.
+    float goal_target_distance;
     int wosac_on;
     int wosac_fill;
     int wosac_rolls;
@@ -385,6 +407,32 @@ static int drive_control_mode(const char* name) {
     }
     assert(0 && "unknown control_mode");
     return -1;
+}
+
+#define GOAL_RESPAWN 0
+#define GOAL_GENERATE_NEW 1
+#define GOAL_STOP 2
+
+static int drive_goal_behavior(DictItem* item) {
+    if (!item) {
+        return -1;
+    }
+    if (item->str && item->str[0]) {
+        if (strcmp(item->str, "respawn") == 0) {
+            return GOAL_RESPAWN;
+        }
+        if (strcmp(item->str, "generate_new_goals") == 0
+                || strcmp(item->str, "generate_new_goal") == 0) {
+            return GOAL_GENERATE_NEW;
+        }
+        if (strcmp(item->str, "stop") == 0) {
+            return GOAL_STOP;
+        }
+        assert(0 && "unknown goal_behavior");
+    }
+    int v = (int)item->value;
+    assert(v >= GOAL_RESPAWN && v <= GOAL_STOP);
+    return v;
 }
 
 static int control_type_ok(int mode, int type) {
@@ -1266,6 +1314,16 @@ int collision_check(Drive* env, int agent_idx) {
 
     agent->offroad_state = offroad;
     agent->collision_state = collided;
+    // PufferLib 5.0 spawn immunity. A respawned car, or a hit on one,
+    // is not a vehicle collision. Offroad still counts.
+    if (collided == AGENT_COLLISION && agent->respawn_timestep != -1) {
+        agent->collision_state = NO_COLLISION;
+        car_collided_with_index = -1;
+    } else if (collided == AGENT_COLLISION && car_collided_with_index >= 0
+            && env->entities[car_collided_with_index].respawn_timestep != -1) {
+        agent->collision_state = NO_COLLISION;
+        car_collided_with_index = -1;
+    }
     assert(agent_idx >= 0 && agent_idx < DRIVE_AGENT_MAX);
     drive_hit_with[agent_idx] = car_collided_with_index;
     return car_collided_with_index;
@@ -1454,6 +1512,7 @@ static void load_world(Drive* env) {
         e->x = INVALID_POSITION;
         e->y = INVALID_POSITION;
         e->lane_node = -1;
+        e->respawn_timestep = -1;
     }
     if (nroads > 0) {
         memcpy(neu + bodies, env->entities, (size_t)nroads * sizeof(Entity));
@@ -1740,6 +1799,64 @@ static void write_goal(Entity* e, float gx, float gy) {
     e->goal_position_y = gy;
     e->goal_position_z = 0.0f;
     e->reached_goal = 0;
+}
+
+// Next goal after an arrival. The car stays. The point is the forward
+// lane point nearest goal_target_distance. No point ahead keeps the
+// reached flag so the same point is not paid again.
+static void sample_new_goal(Drive* env, Entity* agent, int agent_idx) {
+    float best_x = agent->goal_position_x;
+    float best_y = agent->goal_position_y;
+    float best_err = 1.0e30f;
+    float target = env->goal_target_distance;
+    for (int i = 0; i < env->lane_n; i++) {
+        float dx = env->lane_x[i] - agent->x;
+        float dy = env->lane_y[i] - agent->y;
+        if (dx * agent->heading_x + dy * agent->heading_y <= 0.0f) {
+            continue;
+        }
+        float dist = sqrtf(dx * dx + dy * dy);
+        float err = dist - target;
+        if (err < 0.0f) {
+            err = -err;
+        }
+        if (err < best_err) {
+            best_err = err;
+            best_x = env->lane_x[i];
+            best_y = env->lane_y[i];
+        }
+    }
+    if (best_err >= 1.0e30f) {
+        for (int j = 0; j < env->active_agent_count; j++) {
+            if (j == agent_idx || env->entities[j].goals_sampled <= 0) {
+                continue;
+            }
+            best_x = env->entities[j].init_goal_x;
+            best_y = env->entities[j].init_goal_y;
+            best_err = 0.0f;
+            break;
+        }
+    }
+    if (best_err >= 1.0e30f) {
+        agent->reached_goal = 1;
+        return;
+    }
+    write_goal(agent, best_x, best_y);
+    agent->goals_sampled++;
+    agent->collided_this_goal = 0;
+}
+
+// Episode start. Stored so a later mode can return the car here.
+static void remember_home(Entity* e) {
+    e->home_x = e->x;
+    e->home_y = e->y;
+    e->home_heading = e->heading;
+    e->home_vx = e->vx;
+    e->home_vy = e->vy;
+    e->respawn_timestep = -1;
+    e->reached_goal = 0;
+    e->reached_goal_this_episode = 0;
+    e->collided_before_goal = 0;
 }
 
 static void sit_on_lane(Drive* env, Entity* e, int k) {
@@ -2048,6 +2165,9 @@ void initialize_env(Drive* env) {
             assert(!check_aabb_collision(e, &env->entities[j]));
         }
         e->goals_sampled = 1;
+        e->init_goal_x = e->goal_position_x;
+        e->init_goal_y = e->goal_position_y;
+        remember_home(e);
     }
 }
 
@@ -2056,6 +2176,9 @@ void initialize_env(Drive* env) {
 static void seat_logged(Entity* e, LogSpawn* s, int scored) {
     e->collided_before_goal = 0;
     e->reached_goal = 0;
+    e->respawn_timestep = -1;
+    e->reached_goal_this_episode = 0;
+    e->home_x = INVALID_POSITION;
     e->goals_sampled = 0;
     e->goals_completed = 0;
     e->goals_clean = 0;
@@ -2098,7 +2221,10 @@ static void seat_logged(Entity* e, LogSpawn* s, int scored) {
     e->width = width;
     e->valid = 1;
     write_goal(e, s->gx, s->gy);
+    e->init_goal_x = e->goal_position_x;
+    e->init_goal_y = e->goal_position_y;
     e->goals_sampled = scored;
+    remember_home(e);
 }
 
 // Policy slot 0 is the self-driving car. Partners and training ghosts
@@ -2321,101 +2447,6 @@ static void human_controls(Drive* env) {
     }
 }
 
-static int try_respawn_pose(Drive* env, int agent_idx, int want_new_goal,
-        float gx, float gy) {
-    Entity* e = &env->entities[agent_idx];
-    int npts = env->lane_n;
-    int tries = npts * 2;
-    if (tries < 64) {
-        tries = 64;
-    }
-    float keep2 = MIN_DISTANCE_TO_GOAL * MIN_DISTANCE_TO_GOAL;
-    for (int attempt = 0; attempt < tries; attempt++) {
-        int k = (int)(rand_r(&env->rng) % (unsigned)npts);
-        if (env->lane_hx[k] == 0.0f && env->lane_hy[k] == 0.0f) {
-            continue;
-        }
-        sit_on_lane(env, e, k);
-        if (spot_taken(env, agent_idx)) {
-            continue;
-        }
-        collision_check(env, agent_idx);
-        if (e->collision_state != NO_COLLISION) {
-            e->collision_state = NO_COLLISION;
-            continue;
-        }
-        e->lane_node = k;
-        if (want_new_goal) {
-            if (!pick_forward_goal(env, e, agent_idx)) {
-                continue;
-            }
-        } else {
-            float dx = e->x - gx;
-            float dy = e->y - gy;
-            if (dx * dx + dy * dy < keep2) {
-                continue;
-            }
-            write_goal(e, gx, gy);
-        }
-        e->goals_sampled++;
-        e->collided_this_goal = 0;
-        return 1;
-    }
-    return 0;
-}
-
-static void respawn_agent(Drive* env, int agent_idx) {
-    Entity* e = &env->entities[agent_idx];
-    float ox = e->x;
-    float oy = e->y;
-    float oh = e->heading;
-    float ohx = e->heading_x;
-    float ohy = e->heading_y;
-    float ovx = e->vx;
-    float ovy = e->vy;
-    float gx = e->goal_position_x;
-    float gy = e->goal_position_y;
-    int onode = e->lane_node;
-    int node = -1;
-    float best_d = LANE_NODE_SNAP * LANE_NODE_SNAP;
-    for (int i = 0; i < env->lane_n; i++) {
-        float dot = ohx * env->lane_hx[i] + ohy * env->lane_hy[i];
-        if (dot <= LANE_HEADING_DOT) {
-            continue;
-        }
-        float dx = env->lane_x[i] - ox;
-        float dy = env->lane_y[i] - oy;
-        float d2 = dx * dx + dy * dy;
-        if (d2 <= best_d) {
-            best_d = d2;
-            node = i;
-        }
-    }
-    if (node >= 0) {
-        e->lane_node = node;
-        if (pick_forward_goal(env, e, agent_idx)) {
-            e->goals_sampled++;
-            e->collided_this_goal = 0;
-            return;
-        }
-    }
-    if (try_respawn_pose(env, agent_idx, 1, gx, gy)
-            || try_respawn_pose(env, agent_idx, 0, gx, gy)) {
-        return;
-    }
-    e->x = ox;
-    e->y = oy;
-    e->heading = oh;
-    e->heading_x = ohx;
-    e->heading_y = ohy;
-    e->vx = ovx;
-    e->vy = ovy;
-    e->lane_node = onode;
-    e->goal_position_x = gx;
-    e->goal_position_y = gy;
-    e->reached_goal = 1;
-}
-
 // Gigaflow's velocity term, with the speed floor replaced by the band.
 // SPEED_ALPHA * dt * max(lane alignment, 0). Speeds are m/s.
 float speed_bonus(Drive* env, Entity* agent) {
@@ -2553,12 +2584,8 @@ static float route_progress(Drive* env, float px, float py, int frame,
     return ratio;
 }
 
-// Pads (goals_sampled == 0) are not cars. A logged scene ends when
-// every spawned car has arrived, or at episode_length, whichever
-// comes first. That length is this log's state count, unless the
-// ini is shorter. goal_stop runs the configured horizon. CARLA
-// respawns while goal_resample is on, and ends the same way as a
-// log when it is off.
+// Pads (goals_sampled == 0) are not cars. safe_goal is the first
+// arrival with no contact before it. Later goals do not change it.
 static void end_episode(Drive* env) {
     env->episode_ends++;
     if (env->wosac_on) {
@@ -2588,8 +2615,8 @@ static void end_episode(Drive* env) {
         if (env->entities[i].goals_sampled <= 0) {
             continue;
         }
-        float sampled = (float)env->entities[i].goals_sampled;
-        float completion = (float)env->entities[i].goals_completed / sampled;
+        int reached = env->entities[i].reached_goal_this_episode;
+        float completion = reached ? 1.0f : 0.0f;
         env->logs[i].completion_rate = completion;
         env->log.completion_rate += completion;
         env->log.offroad_rate += env->logs[i].offroad_rate;
@@ -2599,15 +2626,17 @@ static void end_episode(Drive* env) {
         env->log.total_distance_travelled += env->logs[i].total_distance_travelled;
         env->log.total_infractions += env->logs[i].total_infractions;
         env->log.distance_before_first_failure += env->logs[i].distance_before_first_failure;
-        int reached = env->entities[i].goals_completed;
         float safe = 0.0f;
-        if (reached > 0) {
-            safe = (float)env->entities[i].goals_clean / (float)reached;
+        if (reached && !env->entities[i].collided_before_goal) {
+            safe = 1.0f;
         }
         env->logs[i].score = safe;
-        env->log.score += env->logs[i].score;
+        env->log.score += safe;
+        env->logs[i].safe_goal = safe;
+        env->log.safe_goal += safe;
+        env->logs[i].perf = safe;
         env->log.jerk += env->logs[i].jerk;
-        env->log.perf += env->logs[i].perf;
+        env->log.perf += safe;
         env->log.episode_length += env->logs[i].episode_length;
         env->log.episode_return += env->logs[i].episode_return;
         env->log.speed_sum += env->logs[i].speed_sum;
@@ -2622,18 +2651,27 @@ static void end_episode(Drive* env) {
     puf_reset(env);
 }
 
-static int logs_finished(Drive* env) {
+// Every scored car has reached at least one goal.
+static int all_scored_reached(Drive* env) {
     int any = 0;
     for (int i = 0; i < env->active_agent_count; i++) {
         if (env->entities[i].goals_sampled <= 0) {
             continue;
         }
         any = 1;
-        if (!env->entities[i].reached_goal) {
+        if (!env->entities[i].reached_goal_this_episode) {
             return 0;
         }
     }
     return any;
+}
+
+static void mark_done(Drive* env) {
+    for (int i = 0; i < env->active_agent_count; i++) {
+        if (env->agents[i].terminals) {
+            env->agents[i].terminals[0] = 1;
+        }
+    }
 }
 
 void puf_step(Drive* env) {
@@ -2648,50 +2686,30 @@ void puf_step(Drive* env) {
         }
         env->agents[i].rewards[0] = 0;
         env->agents[i].terminals[0] = 0;
-        int pad = env->entities[i].goals_sampled <= 0;
-        int done = env->entities[i].reached_goal && !env->goal_stop;
-        int hold = env->log_spawn || !env->goal_resample;
-        if (hold && (pad || done)) {
-            env->agents[i].terminals[0] = 1;
-        }
     }
     env->timestep++;
 
+    // The limit step is not simulated. Done was set on the previous step.
     if (env->timestep == env->episode_length) {
         end_episode(env);
         return;
     }
     replay_partners(env);
 
-    float step_jerk[DRIVE_AGENT_MAX] = {0};
     float step_distance[DRIVE_AGENT_MAX] = {0};
     for (int i = 0; i < env->active_agent_count; i++) {
         Entity* agent = &env->entities[i];
         if (agent->x == INVALID_POSITION) {
             continue;
         }
-        if (env->goal_stop && agent->reached_goal) {
-            agent->vx = 0.0f;
-            agent->vy = 0.0f;
-            continue;
-        }
         env->logs[i].episode_length += 1;
         agent->collision_state = NO_COLLISION;
-        // |Δv| / dt, same term as PufferDrive classic dynamics. The
-        // coefficient is reward_jerk (that code uses -0.0002).
-        float prev_vx = agent->vx;
-        float prev_vy = agent->vy;
         move_dynamics(env, i);
-        // Path length for meters per infraction. Includes the contact step.
         float speed = sqrtf(agent->vx * agent->vx + agent->vy * agent->vy);
         step_distance[i] = speed * SIM_DT;
         env->logs[i].total_distance_travelled += step_distance[i];
         env->logs[i].speed_sum += speed;
         env->logs[i].speed_steps += 1.0f;
-        float dvx = agent->vx - prev_vx;
-        float dvy = agent->vy - prev_vy;
-        step_jerk[i] = env->reward_jerk
-            * sqrtf(dvx * dvx + dvy * dvy) / SIM_DT;
     }
 
     for (int i = 0; i < env->active_agent_count; i++) {
@@ -2702,7 +2720,8 @@ void puf_step(Drive* env) {
         agent->collision_state = NO_COLLISION;
         int other = collision_check(env, i);
         int collision_state = agent->collision_state;
-        if (collision_state == AGENT_COLLISION) {
+        if (collision_state == AGENT_COLLISION
+                && agent->respawn_timestep == -1) {
             env->agents[i].rewards[0] = env->reward_vehicle_collision;
             env->logs[i].episode_return += env->reward_vehicle_collision;
             env->logs[i].collision_rate = 1.0f;
@@ -2731,7 +2750,7 @@ void puf_step(Drive* env) {
         if (collision_state > NO_COLLISION) {
             env->logs[i].total_infractions += 1.0f;
             agent->collided_this_goal = 1;
-            if (agent->goals_completed == 0) {
+            if (!agent->reached_goal_this_episode) {
                 agent->collided_before_goal = 1;
             }
             agent->failed = 1;
@@ -2744,20 +2763,12 @@ void puf_step(Drive* env) {
             agent->x, agent->y,
             agent->goal_position_x, agent->goal_position_y);
 
-        // Inside the goal radius, once per goal. Respawn samples the next one.
-        // Staying on the same point does not pay again. goal_stop also
-        // requires speed at or under goal_speed, matching PufferDrive.
         float radius = MIN_DISTANCE_TO_GOAL;
         if (env->goal_radius > 0.0f) {
             radius = env->goal_radius;
         }
-        int arrived = distance_to_goal < radius && !agent->reached_goal;
-        if (arrived && env->goal_stop) {
-            float speed = sqrtf(agent->vx * agent->vx + agent->vy * agent->vy);
-            if (speed > env->goal_speed) {
-                arrived = 0;
-            }
-        }
+        int arrived = distance_to_goal < radius && !agent->reached_goal
+            && agent->goals_sampled > 0;
         if (env->control_mode == CONTROL_SDC_ONLY && env->replay_x
                 && i == 0 && agent->goals_sampled > 0
                 && agent->x != INVALID_POSITION) {
@@ -2774,53 +2785,26 @@ void puf_step(Drive* env) {
             env->agents[i].rewards[0] += env->reward_goal;
             env->logs[i].episode_return += env->reward_goal;
             agent->reached_goal = 1;
-            if (env->control_mode == CONTROL_SDC_ONLY && env->replay_x
-                    && i == 0) {
-                env->logs[i].route_progress = 1.0f;
-            }
+            agent->reached_goal_this_episode = 1;
             agent->goals_completed++;
             if (!agent->collided_this_goal) {
                 agent->goals_clean++;
             }
-            // First clean arrival. Score is the full-episode safe share.
-            if (agent->goals_completed == 1 && !agent->collided_before_goal) {
-                env->logs[i].perf = 1.0f;
+            if (env->control_mode == CONTROL_SDC_ONLY && env->replay_x
+                    && i == 0) {
+                env->logs[i].route_progress = 1.0f;
             }
-        }
-
-        float jerk_penalty = step_jerk[i];
-        env->agents[i].rewards[0] += jerk_penalty;
-        env->logs[i].episode_return += jerk_penalty;
-        env->logs[i].jerk += jerk_penalty;
-        float bonus = speed_bonus(env, agent);
-        env->agents[i].rewards[0] += bonus;
-        env->logs[i].episode_return += bonus;
-        int remove = env->log_spawn || !env->goal_resample;
-        if (arrived && env->log_spawn && env->goal_stop) {
-            agent->vx = 0.0f;
-            agent->vy = 0.0f;
-        } else if (arrived && remove) {
-            env->agents[i].terminals[0] = 1;
-            agent->vx = 0.0f;
-            agent->vy = 0.0f;
-            agent->x = INVALID_POSITION;
-            agent->y = INVALID_POSITION;
-            env->bins_ready = 0;
-        } else if (arrived) {
-            respawn_agent(env, i);
+            sample_new_goal(env, agent, i);
         }
     }
 
-    // Human-replay runs to episode_length. Stopping at the goal would
-    // reset inside a trainer horizon and count another episode.
-    // Training ends once every scored car has arrived. A recording
-    // leaves that reset to the player: each arrival still parks that
-    // car, and the player stops when every followed car has arrived.
-    // goal_resample off uses that same early end on a road map.
-    if ((env->log_spawn || !env->goal_resample) && !env->goal_stop
-            && env->control_mode != CONTROL_SDC_ONLY
-            && !puf_record_enabled()
-            && logs_finished(env)) {
+    // Everyone has reached a goal, or this was the last simulated step.
+    // The done flag is read on the next forward, before the reset step.
+    int early = !puf_record_enabled() && all_scored_reached(env);
+    if (early || env->timestep == env->episode_length - 1) {
+        mark_done(env);
+    }
+    if (early) {
         end_episode(env);
         return;
     }
@@ -2834,6 +2818,16 @@ void puf_init(Env* env, Dict* kwargs) {
     env->reward_vehicle_collision = dict_get(kwargs, "reward_vehicle_collision");
     env->reward_offroad_collision = dict_get(kwargs, "reward_offroad_collision");
     env->reward_goal = dict_get(kwargs, "reward_goal");
+    env->reward_goal_post_respawn = 0.0f;
+    env->reward_vehicle_collision_post_respawn = 0.0f;
+    DictItem* post_goal = dict_find(kwargs, "reward_goal_post_respawn");
+    if (post_goal) {
+        env->reward_goal_post_respawn = (float)post_goal->value;
+    }
+    DictItem* post_hit = dict_find(kwargs, "reward_vehicle_collision_post_respawn");
+    if (post_hit) {
+        env->reward_vehicle_collision_post_respawn = (float)post_hit->value;
+    }
     env->reward_jerk = dict_get(kwargs, "reward_jerk");
     // Ini values are km/h. A target of 0 pays nothing.
     env->target_speed = dict_get(kwargs, "target_speed") * KMH_TO_MPS;
@@ -2906,6 +2900,16 @@ void puf_init(Env* env, Dict* kwargs) {
     if (gres && gres->value == 0.0) {
         env->goal_resample = 0;
     }
+    env->goal_behavior = drive_goal_behavior(
+        dict_find(kwargs, "goal_behavior"));
+    env->goal_target_distance = 30.0f;
+    DictItem* gdist = dict_find(kwargs, "goal_target_distance");
+    if (gdist && gdist->value > 0.0) {
+        env->goal_target_distance = (float)gdist->value;
+    }
+    if (env->goal_behavior == GOAL_STOP) {
+        env->goal_stop = 1;
+    }
     DictItem* wdir = dict_find(kwargs, "wosac_dir");
     if (wdir && wdir->str && wdir->str[0]
             && strcmp(wdir->str, "none") != 0) {
@@ -2914,15 +2918,6 @@ void puf_init(Env* env, Dict* kwargs) {
         env->wosac_on = 1;
     }
     load_world(env);
-    // Waymo training stops at the scenario length (91). The ini value
-    // is the longest log, so a shorter scene is not held open past its
-    // last frame. Human-replay and goal_stop keep the ini horizon.
-    if (env->log_spawn && !env->wosac_on
-            && env->control_mode != CONTROL_SDC_ONLY
-            && !env->goal_stop && env->log_traj > 1
-            && env->episode_length > env->log_traj) {
-        env->episode_length = env->log_traj;
-    }
     if (env->wosac_on) {
         int steps = env->episode_length;
         assert(steps > 0 && steps <= 256);
@@ -2955,15 +2950,8 @@ void puf_reload_map(Drive* env, int map_id) {
     free(env->map_name);
     env->map_name = strdup(map_file);
     env->map_id = map_id;
-    // A short log clamps episode_length. The next file may be longer.
     env->episode_length = (int)dict_get(env->cfg, "episode_length");
     load_world(env);
-    if (env->log_spawn && !env->wosac_on
-            && env->control_mode != CONTROL_SDC_ONLY
-            && !env->goal_stop && env->log_traj > 1
-            && env->episode_length > env->log_traj) {
-        env->episode_length = env->log_traj;
-    }
     if (env->wosac_on) {
         int steps = env->episode_length;
         assert(steps > 0 && steps <= 256);
@@ -2991,6 +2979,7 @@ static const char* drive_score_town_key(int map_id) {
 void puf_log(Log* log, Dict* out) {
     dict_set(out, "perf", log->perf);
     dict_set(out, "score", log->score);
+    dict_set(out, "safe_goal", log->safe_goal);
     dict_set(out, "jerk", log->jerk);
     dict_set(out, "episode_return", log->episode_return);
     dict_set(out, "episode_length", log->episode_length);
