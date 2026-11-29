@@ -25,10 +25,15 @@ if [[ -n ${WANDB_API_KEY:-} ]]; then
     printf 'user = "api:%s"\n' "$WANDB_API_KEY" > "$credentials"
     request+=(--config "$credentials")
 fi
-mutation='mutation Upsert($name:String!,$model:String!,$entity:String,$group:String,$display:String,$tags:[String!]){upsertBucket(input:{name:$name,modelName:$model,entityName:$entity,groupName:$group,displayName:$display,tags:$tags}){bucket{project{name entity{name}}}}}'
-result=$(jq -nc --arg query "$mutation" --arg name "$run" --arg model "$project" \
+# Keep swept values queryable on each W&B trial.
+config=$(printf '%s\n' "${args[@]}" | jq -Rsc '
+    split("\n") | map(select(test("^--(train|env)\\.[^=]+=")) |
+    capture("^--(?<key>[^=]+)=(?<val>.*)$") |
+    {key:.key,value:{value:(.val | tonumber? // .)}}) | from_entries')
+mutation='mutation Upsert($config:JSONString,$name:String!,$model:String!,$entity:String,$group:String,$display:String,$tags:[String!]){upsertBucket(input:{config:$config,name:$name,modelName:$model,entityName:$entity,groupName:$group,displayName:$display,tags:$tags}){bucket{project{name entity{name}}}}}'
+result=$(jq -nc --arg config "$config" --arg query "$mutation" --arg name "$run" --arg model "$project" \
     --arg entity "${WANDB_ENTITY:-}" --arg group "$group" --arg display "$display" --arg tag "$tag" \
-    '{query:$query,variables:{name:$name,model:$model,entity:(if $entity=="" then null else $entity end),group:$group,display:$display,tags:[$tag]}}' |
+    '{query:$query,variables:{config:$config,name:$name,model:$model,entity:(if $entity=="" then null else $entity end),group:$group,display:$display,tags:[$tag]}}' |
     "${request[@]}" "$base/graphql" --data-binary @-)
 entity=$(jq -er '.data.upsertBucket.bucket.project.entity.name // error((.errors|tostring))' <<< "$result")
 endpoint="$base/files/$entity/$project/$run/file_stream"

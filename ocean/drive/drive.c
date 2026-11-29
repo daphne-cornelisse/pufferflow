@@ -114,5 +114,5 @@ int drive_truncated(Env *env, int i) { return env->sim->truncations[i]; }
 void drive_record_frame(Env *env, const char *path) {
     env->sim->render_mode = RENDER_HEADLESS;
     env->sim->record_path = path;
-    c_render(env->sim, VIEW_MODE_FOLLOW_AGENT, 0);
+    c_render(env->sim, VIEW_MODE_FOLLOW_AGENT, 1);
 }

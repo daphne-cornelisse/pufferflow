@@ -5085,21 +5085,11 @@ void c_render(Drive *env, int view_mode, int draw_traces) {
         if (view_mode == VIEW_MODE_SIM_STATE || view_mode == VIEW_MODE_FOLLOW_AGENT) {
             int track = -1;
             if (view_mode == VIEW_MODE_FOLLOW_AGENT && env->active_agent_count > 0) {
-                int current_ok = 0;
                 if (client->follow_ready) {
-                    for (int i = 0; i < env->active_agent_count; i++) {
-                        int idx = env->active_agent_indices[i];
-                        int still_there = !env->entities[idx].removed ||
-                                          env->entities[idx].collision_state > 0 ||
-                                          env->entities[idx].offroad_state > 0;
-                        if (idx == client->follow_agent && still_there &&
-                            env->entities[idx].x != INVALID_POSITION) {
-                            current_ok = 1;
-                            break;
-                        }
-                    }
+                    Entity *car = &env->entities[client->follow_agent];
+                    client->follow_ready = !car->removed && car->x != INVALID_POSITION;
                 }
-                if (!client->follow_ready || !current_ok) {
+                if (!client->follow_ready) {
                     int choices[ACTOR_CAP];
                     int nchoices = 0;
                     for (int i = 0; i < env->active_agent_count && nchoices < ACTOR_CAP; i++) {
@@ -5119,7 +5109,7 @@ void c_render(Drive *env, int view_mode, int draw_traces) {
                 track = env->sdc_track_index;
             }
             if (track >= 0) {
-                // Zoomed orthographic shot, one agent for the whole episode.
+                // Keep the same car in frame until it leaves the simulation.
                 Entity *followed = &env->entities[track];
                 camera.position = (Vector3){followed->x, followed->y, 400.0f};
                 camera.target = (Vector3){followed->x, followed->y, 0.0f};

@@ -1,5 +1,6 @@
 #include "policy.h"
 #include "drive.h"
+#include "train_result.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -262,7 +263,8 @@ Log evaluate(DrivePolicy &p, Dict *cfg, torch::Device device, const std::string 
     Fleet f(&eval,4,128,true);
     int scene = video.empty() ? 0 : rand()%f.count;
     for (int i=0; i<frames; i++) {
-        if (!video.empty()) drive_record_frame(&f.scenes[scene],video.c_str());
+        if (!video.empty() && !f.terminals.narrow(0,scene*128,128).all().item<bool>())
+            drive_record_frame(&f.scenes[scene],video.c_str());
         auto [logits,value,state] = p.forward(f.obs.to(device).unsqueeze(1),f.state);
         f.state = state;
         f.step(decide(logits).action.squeeze(1));
@@ -274,9 +276,48 @@ Log evaluate(DrivePolicy &p, Dict *cfg, torch::Device device, const std::string 
 }
 
 int main(int argc, char **argv) {
+    if (argc>=3 && std::string(argv[1])=="sweep") {
+        argv[1] = argv[0];
+        argv[0] = (char *)"build/drive_sweep";
+        execv(argv[0],argv);
+        perror("starting native Protein sweep");
+        return 1;
+    }
+    if (argc==4 && std::string(argv[1])=="render") {
+        Ini ini{};
+        puf_ini_load_env(&ini,"drive",0,nullptr);
+        torch::Device device = torch::cuda::is_available() ? torch::kCUDA : torch::kCPU;
+        DrivePolicy policy;
+        torch::serialize::InputArchive archive;
+        archive.load_from(argv[2],device);
+        policy.to(device);
+        policy.load(archive);
+        policy.eval();
+        evaluate(policy,puf_ini_section(&ini,"env",0),device,argv[3]);
+        puf_ini_free(&ini);
+        return std::filesystem::file_size(argv[3]) ? 0 : 1;
+    }
     if (argc<2 || std::string(argv[1])!="train") {
-        std::cerr << "Usage: puffer train [--section.key=value ...]\n";
+        std::cerr << "Usage: puffer train [--section.key=value ...] | puffer render CHECKPOINT OUTPUT.mp4\n";
         return 2;
+    }
+    if (getenv("DRIVE_SWEEP_WANDB")) {
+        unsetenv("DRIVE_SWEEP_WANDB");
+        std::vector<char *> cmd{(char *)"bash",(char *)"scripts/drive_wandb.sh"};
+        cmd.insert(cmd.end(),argv,argv+argc);
+        cmd.push_back((char *)"--wandb-group");
+        cmd.push_back((char *)"drive_port_curriculum");
+        cmd.push_back((char *)"--wandb-run-name");
+        std::string name = "curriculum";
+        for (int i=2;i<argc;i++) {
+            std::string arg(argv[i]);
+            if (arg.rfind("--base.run_id=",0)==0) name = arg.substr(14);
+        }
+        cmd.push_back(name.data());
+        cmd.push_back(nullptr);
+        execvp(cmd.front(),cmd.data());
+        perror("starting sweep trial logger");
+        return 1;
     }
     for (int i = 2; i < argc; i++) {
         if (std::string(argv[i]) == "--wandb") {
@@ -300,7 +341,9 @@ int main(int argc, char **argv) {
     std::vector<char *> args;
     for (auto &arg : overrides) args.push_back(arg.data());
     Ini ini{};
-    puf_ini_load_env(&ini,"drive",args.size(),args.data());
+    puf_ini_load_env(&ini,"drive",0,nullptr);
+    if (const char *overlay = getenv("DRIVE_SWEEP_CONFIG")) puf_ini_load_file(&ini,overlay);
+    for (size_t i=0;i<args.size();i++) puf_ini_apply_arg(&ini,"base",args[i],i);
     auto *cfg = puf_ini_section(&ini,"train",0);
     auto *env = puf_ini_section(&ini,"env",0);
     torch::Device device(dict_get_str(cfg,"device"));
@@ -328,6 +371,11 @@ int main(int argc, char **argv) {
     std::cerr << "Run directory " << dir << std::endl;
     int interval = puf_ini_get(&ini,"base","eval_interval");
     auto start = Clock::now();
+    TrainResult result{};
+    int bins = puf_ini_get(&ini,"sweep","downsample");
+    int result_fd = puf_ini_get(&ini,"base","result_fd");
+    TORCH_CHECK(bins>0 && bins<=TRAIN_RESULT_MAX_POINTS);
+    int samples[TRAIN_RESULT_MAX_POINTS]{};
     Metrics cumulative_times;
     for (int epoch=0; steps<budget; epoch++) {
         int length = 128+int(128.*steps/budget);
@@ -368,6 +416,15 @@ int main(int argc, char **argv) {
             stats["metrics/speeding_rate"] = log.speeding_rate/std::max(1.f,log.cruise_agents);
             stats["metrics/free_flow_efficiency"] = log.cruise_agents ? log.free_flow_efficiency/log.cruise_agents : 1;
         }
+        if (result_fd && log.n) {
+            auto score = stats.at(puf_ini_get_str(&ini,"sweep","metric"));
+            int bin = std::min<long>(bins-1,(steps-1)*bins/budget);
+            samples[bin]++;
+            result.scores[bin] += score;
+            result.costs[bin] += stats.at("uptime");
+            result.step_points[bin] += steps;
+            result.score = score;
+        }
         for (auto &[k,v] : stats) {
             if (k.rfind("performance/",0)==0) v = (cumulative_times[k] += v);
             if (std::isfinite(v)) row << ",\"" << k << "\":" << v;
@@ -404,5 +461,21 @@ int main(int argc, char **argv) {
             f.reset();
             f = fleet();
         }
+    }
+    if (result_fd) {
+        for (int i=0;i<bins;i++) {
+            if (!samples[i]) continue;
+            int j = result.points++;
+            result.scores[j] = result.scores[i]/samples[i];
+            result.costs[j] = result.costs[i]/samples[i];
+            result.step_points[j] = result.step_points[i]/samples[i];
+        }
+        TORCH_CHECK(result.points>0,"sweep trial produced no completed training episodes");
+        int last = result.points-1;
+        result.scores[last] = result.score;
+        result.costs[last] = result.cost = elapsed(start);
+        result.step_points[last] = result.steps = steps;
+        TORCH_CHECK(write(result_fd,&result,sizeof(result))==sizeof(result),"failed to send sweep result");
+        close(result_fd);
     }
 }

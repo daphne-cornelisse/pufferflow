@@ -17,3 +17,7 @@ The trainer writes history and policy checkpoints under `logs/<run>/`. With `--w
 The trainer logs masked PPO diagnostics under `losses/`, episode aggregates under `environment/`, and cruise metrics under `metrics/`. Cruise scores are emitted when a scene finishes. W&B keeps the last reported score in its summary between episodes. Every 50 updates the trainer logs an advantage histogram.
 
 The first update, every 250th update, and the final update include a self-play evaluation and a fixed CARLA evaluation. The self-play evaluation records a follow-camera MP4 from one of the four towns under `media/videos/` in the run directory. W&B publishes it as `render/self_play`.
+
+To render a saved native policy, run `./puffer render CHECKPOINT OUTPUT.mp4`. The camera stays with the selected car while it is active and follows another car if that one leaves the scene.
+
+Run the native Protein curriculum sweep with `./puffer sweep config/curriculum.ini --wandb`. The overlay specifies the search ranges and initial trial. It samples the training budget, learning rate, entropy coefficient, gamma, lambda, goal reward, speed reward weight and width, acceleration penalty, and collision and off-road penalties. Trial runs use the W&B group `drive_port_curriculum`, with sampled parameters stored in each run's config.
