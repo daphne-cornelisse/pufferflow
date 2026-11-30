@@ -183,7 +183,11 @@ def _run_rollout_jobs(jobs: list[RolloutJob], workers: int) -> list[dict[str, An
 
 
 def evaluate(args) -> dict[str, Any]:
-    from eval.macro_metrics.plotting import plot_mape_cdfs, plot_representative_fields
+    from eval.macro_metrics.plotting import (
+        plot_direction_comparison,
+        plot_mape_cdfs,
+        plot_representative_fields,
+    )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     _ensure_runtime(args)
@@ -278,11 +282,29 @@ def evaluate(args) -> dict[str, Any]:
                 payload, all_rows, checkpoint_name, scene, figure_path,
                 speed_max_mps=args.speed_max_mps,
             )
+            westbound_figure_path = (
+                args.output_dir
+                / f"scene{scene}_{checkpoint_name}_westbound_comparison.png"
+            )
+            westbound_chosen = plot_direction_comparison(
+                payload,
+                all_rows,
+                checkpoint_name,
+                scene,
+                westbound_figure_path,
+                direction=-1,
+                speed_max_mps=args.speed_max_mps,
+            )
             representative[f"scene{scene}:{checkpoint_name}"] = {
                 **chosen,
                 "ranking_metric": "smoothed pooled velocity MAPE",
                 "figure": str(figure_path),
                 "fields": str(field_path),
+                "westbound": {
+                    **westbound_chosen,
+                    "ranking_metric": "smoothed westbound velocity MAPE",
+                    "figure": str(westbound_figure_path),
+                },
             }
 
     _write_csv(args.output_dir / "rollout_metrics.csv", all_rows)

@@ -247,9 +247,10 @@ def plot_direction_comparison(
             axes[row_index, column_index] = figure.add_subplot(
                 grid_spec[row_index, column_index], sharex=share_x, sharey=share_y
             )
-    diagnostic_spec = grid_spec[:, 2].subgridspec(2, 1, hspace=0.42)
+    diagnostic_spec = grid_spec[:, 2].subgridspec(3, 1, hspace=0.52)
     distribution_axis = figure.add_subplot(diagnostic_spec[0, 0])
-    cell_error_axis = figure.add_subplot(diagnostic_spec[1, 0])
+    mape_histogram_axis = figure.add_subplot(diagnostic_spec[1, 0])
+    cell_error_axis = figure.add_subplot(diagnostic_spec[2, 0])
     mesh = None
     for row_index, (row_label, rollout) in enumerate(selected_rows):
         for column_index, mode in enumerate(("raw", "smoothed")):
@@ -316,6 +317,61 @@ def plot_direction_comparison(
     distribution_axis.set_ylim(0.0, 1.02)
     distribution_axis.legend(frameon=False, loc="lower right")
     _style_axis(distribution_axis)
+
+    histogram_lower = 5.0 * np.floor(min(raw_mape + smoothed_mape) / 5.0)
+    histogram_upper = 5.0 * np.ceil(max(raw_mape + smoothed_mape) / 5.0)
+    histogram_bins = np.arange(histogram_lower, histogram_upper + 5.0, 5.0)
+    for values, label, color, rug_y in (
+        (raw_mape, "Raw", PALETTE[0], 0.74),
+        (smoothed_mape, "Smoothed", PALETTE[1], 0.68),
+    ):
+        mape_histogram_axis.hist(
+            values,
+            bins=histogram_bins,
+            histtype="stepfilled",
+            color=color,
+            edgecolor=color,
+            linewidth=2.0,
+            alpha=0.22,
+            label=f"{label} · n={len(values)}",
+        )
+        mape_histogram_axis.scatter(
+            values,
+            np.full(len(values), rug_y),
+            marker="|",
+            s=50,
+            linewidths=1.0,
+            color=color,
+            transform=mape_histogram_axis.get_xaxis_transform(),
+            clip_on=False,
+        )
+        mape_histogram_axis.axvline(
+            np.median(values), color=color, linestyle="--", linewidth=1.2, alpha=0.8
+        )
+    mape_histogram_axis.set_title(
+        "Rollout MAPE histogram · rug marks show every value",
+        loc="left",
+        fontsize=9.2,
+        fontweight="semibold",
+    )
+    mape_histogram_axis.set_xlabel("Velocity MAPE (%)")
+    mape_histogram_axis.set_ylabel("Rollouts per 5%-point bin")
+    mape_histogram_axis.set_xlim(histogram_bins[0], histogram_bins[-1])
+    maximum_bin_count = max(
+        np.histogram(values, bins=histogram_bins)[0].max()
+        for values in (raw_mape, smoothed_mape)
+    )
+    mape_histogram_axis.set_ylim(0.0, 1.55 * maximum_bin_count)
+    legend_handles, legend_labels = mape_histogram_axis.get_legend_handles_labels()
+    mape_histogram_axis.legend(
+        legend_handles[::-1],
+        legend_labels[::-1],
+        frameon=False,
+        ncol=2,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 0.99),
+    )
+    _style_axis(mape_histogram_axis)
 
     cell_errors = {
         mode: _common_cell_absolute_errors(payload, mode, suffix)
