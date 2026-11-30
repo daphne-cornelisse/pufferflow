@@ -23,6 +23,8 @@ from eval.macro_metrics.speed_field import (
     build_speed_field,
     velocity_error,
 )
+from eval.macro_metrics.temporal_psd import compare_position_temporal_psd
+from eval.macro_metrics.time_alignment import align_speed_fields
 from eval.macro_metrics.velocity_mape import _rollout_seed, _worker_count
 
 
@@ -145,6 +147,75 @@ class SpeedFieldTest(unittest.TestCase):
         }
         errors = _common_cell_absolute_errors(payload, "raw", "wb")
         np.testing.assert_allclose(np.sort(errors), [0.0, 1.0, 2.0, 3.0, 3.0])
+
+
+class WaveMetricTest(unittest.TestCase):
+    def setUp(self):
+        positions = np.arange(8, dtype=np.float64)[:, None]
+        times = np.arange(64, dtype=np.float64)[None, :]
+        self.free_flow = 30.0
+        center = 2.0 + times / 20.0
+        self.wave_deficit = 12.0 * np.exp(-0.5 * ((positions - center) / 0.8) ** 2)
+        self.ground_truth = self.free_flow - self.wave_deficit
+
+    def test_global_time_alignment_recovers_delay_but_not_spatial_shift(self):
+        delayed = np.full_like(self.ground_truth, self.free_flow)
+        delayed[:, 4:] = self.ground_truth[:, :-4]
+        aligned = align_speed_fields(
+            self.ground_truth, delayed, max_lag_seconds=8.0
+        )
+        self.assertEqual(aligned.best_lag_bins, 4)
+        self.assertGreater(aligned.deficit_cosine_similarity, 0.999)
+        self.assertGreater(aligned.alignment_cosine_gain, 0.04)
+        self.assertLess(aligned.symmetric_deficit_error_percent, 1.0e-10)
+
+        displaced = np.full_like(delayed, self.free_flow)
+        displaced[1:] = delayed[:-1]
+        spatial_error = align_speed_fields(
+            self.ground_truth, displaced, max_lag_seconds=8.0
+        )
+        self.assertGreater(
+            spatial_error.symmetric_deficit_error_percent,
+            aligned.symmetric_deficit_error_percent + 20.0,
+        )
+        self.assertLess(
+            spatial_error.deficit_cosine_similarity,
+            aligned.deficit_cosine_similarity - 0.1,
+        )
+
+    def test_position_temporal_psd_ignores_phase_but_penalizes_position(self):
+        times = np.arange(64, dtype=np.float64)
+        amplitudes = np.array([0.0, 0.0, 2.0, 5.0, 8.0, 5.0, 0.0, 0.0])
+        phase = 2.0 * np.pi * 4.0 * times / 64.0
+        gt_deficit = amplitudes[:, None] * (1.0 + 0.8 * np.sin(phase)[None, :])
+        shifted_deficit = amplitudes[:, None] * (
+            1.0 + 0.8 * np.sin(phase - 1.2)[None, :]
+        )
+        ground_truth = self.free_flow - gt_deficit
+        phase_shifted = self.free_flow - shifted_deficit
+        phase_result = compare_position_temporal_psd(
+            ground_truth,
+            phase_shifted,
+            temporal_window="none",
+            min_position_power_fraction=0.05,
+        )
+        self.assertLess(phase_result.log_psd_mae_db, 0.1)
+        self.assertGreater(phase_result.spectral_cosine_similarity, 0.999999)
+        self.assertEqual(phase_result.eligible_positions, 4)
+
+        displaced_amplitudes = np.roll(amplitudes, 2)
+        spatially_displaced = self.free_flow - displaced_amplitudes[:, None] * (
+            1.0 + 0.8 * np.sin(phase)[None, :]
+        )
+        displaced_result = compare_position_temporal_psd(
+            ground_truth,
+            spatially_displaced,
+            temporal_window="none",
+            min_position_power_fraction=0.05,
+        )
+        self.assertGreater(displaced_result.log_psd_mae_db, 2.0)
+        self.assertGreater(displaced_result.log_psd_rmse_db, 10.0)
+        self.assertLess(displaced_result.spectral_cosine_similarity, 0.5)
 
 
 class DiagnosticVideoTest(unittest.TestCase):

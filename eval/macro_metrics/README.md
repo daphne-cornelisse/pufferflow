@@ -115,3 +115,36 @@ next evaluation stage. A later shift-tolerant wave metric should remove or
 optimize over *time* phase only (for example, localized temporal spectra at
 each position); it should not use a global 2-D FFT magnitude that also erases
 spatial location.
+
+## Optional wave-structure metrics
+
+`wave_metrics.py` reads the saved smoothed fields, so it does not rerun the
+simulator. Its two Stage 2 metrics are deliberately independent and can be
+enabled together or separately:
+
+- `time_alignment`: choose one roadway-global time lag within a bounded
+  interval by maximizing speed-deficit cosine similarity. The same lag is
+  applied at every roadway position; position is never shifted. The primary
+  distance is symmetric speed-deficit error after alignment.
+- `temporal_psd`: take a temporal spectrum independently at every roadway
+  position. Temporal phase is discarded, but the position axis is retained.
+  A GT-derived power threshold excludes wave-free numerical noise while still
+  scoring strong extra simulated oscillations.
+
+For the 32-rollout Scene 3 archive, evaluate westbound with the default
+±10-second alignment bound and 0–0.25 Hz spectral band:
+
+```bash
+python -m eval.macro_metrics.wave_metrics \
+  analysis/macro_metrics/scene3_coef0p068_vm_smoke/scene3_rl_i24_coef0p068_fields.npz \
+  --direction wb \
+  --metrics time_alignment temporal_psd
+```
+
+Use only one metric by passing a single name after `--metrics`. The outputs
+include per-rollout JSON and CSV, an ensemble summary figure, and a separate
+GT plus metric-ranked best/median/worst field panel for each selected metric.
+The alignment panel adds aligned speed-deficit residuals and lag-search
+curves; the PSD panel adds position-frequency spectra and spectral-error maps.
+The evaluator automatically joins smoothed directional velocity MAPE from
+`summary.json` when that file is beside the field archive.
