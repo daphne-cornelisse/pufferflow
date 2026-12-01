@@ -55,7 +55,7 @@ upload_video() {
         "${request[@]}" "$endpoint" --data-binary @- >/dev/null
 }
 set +e
-DRIVE_WANDB_STREAM=1 "$binary" "${args[@]}" | (
+DRIVE_WANDB_RUN_ID="$run" DRIVE_WANDB_STREAM=1 "$binary" "${args[@]}" | (
     set -e
     offset=0
     summary="{}"

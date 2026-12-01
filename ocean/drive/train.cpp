@@ -3,6 +3,7 @@
 #include "offline/frozen_anchor.h"
 #include "drive.h"
 #include "train_result.h"
+#include "run_log.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -12,7 +13,6 @@
 #include <c10/cuda/CUDAGuard.h>
 #endif
 
-using Metrics = std::map<std::string,double>;
 using Clock = std::chrono::steady_clock;
 static double elapsed(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now()-start).count();
@@ -419,6 +419,14 @@ int main(int argc, char **argv) {
     for (size_t i=0;i<args.size();i++) puf_ini_apply_arg(&ini,"base",args[i],i);
     auto *cfg = puf_ini_section(&ini,"train",0);
     auto *env = puf_ini_section(&ini,"env",0);
+    int bins = puf_ini_get(&ini,"sweep","downsample");
+    int result_fd = puf_ini_get(&ini,"base","result_fd");
+    TORCH_CHECK(bins>0 && bins<=TRAIN_RESULT_MAX_POINTS);
+    DriveRunLog run_log(ini,bins);
+    const auto& dir = run_log.dir;
+    std::ofstream history(dir/"history.jsonl");
+    history.exceptions(std::ios::badbit | std::ios::failbit);
+    std::cerr << "Run log " << run_log.ini_path << std::endl;
     torch::Device device(dict_get_str(cfg,"device"));
     int seed = puf_ini_get(&ini,"base","seed");
     int threads = puf_ini_get(&ini,"vec","num_threads");
@@ -466,17 +474,9 @@ int main(int argc, char **argv) {
     TORCH_CHECK(max_density>=density && increment>0 && length_end>=length_start);
     std::cerr << "Learner: PufferLib 5 Muon, consecutive minibatches" << std::endl;
     std::cerr << "Rollout: " << threads << " threads, " << buffers << " buffers" << std::endl;
-    std::filesystem::path dir = puf_ini_get_str(&ini,"base","log_dir");
-    dir /= std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
-    std::filesystem::create_directories(dir);
-    std::ofstream history(dir/"history.jsonl");
-    std::cerr << "Run directory " << dir << std::endl;
     int interval = puf_ini_get(&ini,"base","eval_interval");
     auto start = Clock::now();
     TrainResult result{};
-    int bins = puf_ini_get(&ini,"sweep","downsample");
-    int result_fd = puf_ini_get(&ini,"base","result_fd");
-    TORCH_CHECK(bins>0 && bins<=TRAIN_RESULT_MAX_POINTS);
     int samples[TRAIN_RESULT_MAX_POINTS]{};
     Metrics cumulative_times;
     for (int epoch=0; steps<budget; epoch++) {
@@ -497,11 +497,13 @@ int main(int argc, char **argv) {
         Log log{};
         for (auto &buffer : f) buffer->collect(log);
         std::ostringstream row;
-        row << "{\"agent_steps\":" << steps << ",\"epoch\":" << epoch+1;
+        row << std::setprecision(17) << "{\"agent_steps\":" << steps;
+        stats["agent_steps"] = steps;
+        stats["epoch"] = epoch+1;
         double adv = update(policy,learner,b,cfg,current_lr,entropy,anchor ? &*anchor : nullptr,stats,row,epoch);
-        row
-            << ",\"losses/adv_abs_mean\":" << adv << ",\"curriculum/episode_length\":" << length
-            << ",\"curriculum/agents_per_map\":" << density;
+        stats["losses/adv_abs_mean"] = adv;
+        stats["curriculum/episode_length"] = length;
+        stats["curriculum/agents_per_map"] = density;
         stats["environment/perc_transitions_used"] = 1.0;
         stats["environment/active_agent_fraction"] = b.mask.mean().item<double>();
         stats["learning_rate"] = current_lr;
@@ -536,37 +538,38 @@ int main(int argc, char **argv) {
             result.step_points[bin] += steps;
             result.score = score;
         }
-        for (auto &[k,v] : stats) {
-            if (k.rfind("performance/",0)==0) v = (cumulative_times[k] += v);
-            if (std::isfinite(v)) row << ",\"" << k << "\":" << v;
-        }
         if (interval>0 && (epoch==0 || (epoch+1)%interval==0 || steps>=budget)) {
             auto video = dir/"media"/"videos"/("self_play_"+std::to_string(steps)+".mp4");
             std::filesystem::create_directories(video.parent_path());
             auto sp = evaluate(policy,env,device,video.string());
-            row << ",\"eval/sp_mean_collisions_per_agent\":" << sp.collisions_per_agent/std::max(1.f,sp.n)
-                << ",\"eval/sp_mean_did_collide\":" << sp.collision_rate/std::max(1.f,sp.n)
-                << ",\"eval/sp_score\":" << sp.score/std::max(1.f,sp.n)
-                << ",\"eval/sp_num_agents\":" << sp.n/4;
+            stats["eval/sp_mean_collisions_per_agent"] = sp.collisions_per_agent/std::max(1.f,sp.n);
+            stats["eval/sp_mean_did_collide"] = sp.collision_rate/std::max(1.f,sp.n);
+            stats["eval/sp_score"] = sp.score/std::max(1.f,sp.n);
+            stats["eval/sp_num_agents"] = sp.n/4;
             if (std::filesystem::exists(video) && std::filesystem::file_size(video)) {
                 row << ",\"render/self_play\":{\"_type\":\"video-file\",\"path\":\"media/videos/"
                     << video.filename().string() << "\",\"caption\":\"Self-play epoch " << epoch+1
                     << "\",\"size\":" << std::filesystem::file_size(video) << "}";
             }
             auto e = evaluate(policy,env,device);
-            row << ",\"eval/carla_collision_rate\":" << e.collision_rate/std::max(1.f,e.n)
-                << ",\"eval/carla_offroad_rate\":" << e.offroad_rate/std::max(1.f,e.n)
-                << ",\"eval/carla_safe_cruising_rate\":" << e.safe_cruising_score/std::max(1.f,e.cruise_agents);
+            stats["eval/carla_collision_rate"] = e.collision_rate/std::max(1.f,e.n);
+            stats["eval/carla_offroad_rate"] = e.offroad_rate/std::max(1.f,e.n);
+            stats["eval/carla_safe_cruising_rate"] = e.safe_cruising_score/std::max(1.f,e.cruise_agents);
+        }
+        for (auto &[k,v] : stats) {
+            if (k.rfind("performance/",0)==0) v = (cumulative_times[k] += v);
+            if (k != "agent_steps" && std::isfinite(v)) row << ",\"" << k << "\":" << v;
         }
         row << "}";
         history << row.str() << std::endl;
+        run_log.record(stats,epoch+1,1+(budget-1)/b.value.numel());
         if (getenv("DRIVE_WANDB_STREAM")) std::cout << dir.string() << '\t';
         std::cout << row.str() << std::endl;
         if ((epoch+1)%500==0 || steps>=budget) {
             torch::serialize::OutputArchive archive;
             policy.save(archive);
             archive.write("num_layers",torch::tensor(policy.lstm->options.num_layers()),true);
-            archive.save_to((dir/("policy-"+std::to_string(steps)+".pt")).string());
+            archive.save_to((run_log.checkpoints/("policy-"+std::to_string(steps)+".pt")).string());
         }
         int stages=(max_density-initial_density+increment-1)/increment+1;
         int desired=std::min(max_density,initial_density+increment*int(steps*stages/budget));

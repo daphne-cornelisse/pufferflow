@@ -12,7 +12,16 @@ bash build.sh drive
 
 The 2B-step budget and reference hyperparameters are in `config/drive.ini`. The four training maps are in `data/carla/binaries`. Each scene starts with 128 cars. The trainer samples a target speed for each car and increases density from 128 to 176 cars in steps of eight across seven equal intervals of the training budget. The final scene in each buffer takes the remaining agent slots. Episode length grows from 128 to 256. Both schedules are configurable in `config/drive.ini`. The fixed evaluation uses 128 cars per town and a 300-step episode at a target speed of 10 m/s.
 
-The trainer writes history and policy checkpoints under `logs/<run>/`. With `--wandb`, it also streams metrics using curl and jq with netrc credentials or `WANDB_API_KEY`. Compare the final training metric `metrics/safe_cruising_score` and fixed evaluation metric `eval/carla_safe_cruising_rate`. The source run `jil34n5x` reported 0.80482 and 0.90180 respectively.
+Each standalone run and Protein trial writes its merged config to `logs/drive/<run_id>.ini` at startup. After each update it atomically refreshes the file with downsampled scalar curves under `[metrics]`. The last entry of each curve is its latest observed value. Full-resolution metrics and histograms are in `logs/drive/<run_id>/history.jsonl`, videos are alongside that history, and policy weights are in `checkpoints/drive/<run_id>/`. The roots follow `base.log_dir` and `base.checkpoint_dir`. The run ID is the Protein trial ID, the supplied `--base.run_id`, or an automatically assigned ID.
+
+To rerun a saved standalone or sweep configuration, copy the settings preceding `[metrics]` into an overlay and give the new process a fresh ID and result pipe setting:
+
+```bash
+sed '/^\[metrics\]$/,$d' logs/drive/RUN_ID.ini > /tmp/drive-replay.ini
+DRIVE_SWEEP_CONFIG=/tmp/drive-replay.ini ./puffer train --base.run_id=None --base.result_fd=0
+```
+
+With `--wandb`, it also streams metrics using curl and jq with netrc credentials or `WANDB_API_KEY`. Compare the final training metric `metrics/safe_cruising_score` and fixed evaluation metric `eval/carla_safe_cruising_rate`. The source run `jil34n5x` reported 0.80482 and 0.90180 respectively.
 
 The trainer logs the native learner’s PPO diagnostics under `losses/`, episode aggregates under `environment/`, and cruise metrics under `metrics/`. Cruise scores are emitted when a scene finishes. W&B keeps the last reported score in its summary between episodes. Every 50 updates the trainer logs an advantage histogram.
 
