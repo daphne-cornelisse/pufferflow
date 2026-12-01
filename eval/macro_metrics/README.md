@@ -119,7 +119,7 @@ spatial location.
 ## Optional wave-structure metrics
 
 `wave_metrics.py` reads the saved smoothed fields, so it does not rerun the
-simulator. Its two Stage 2 metrics are deliberately independent and can be
+simulator. Its three Stage 2 metrics are deliberately independent and can be
 enabled together or separately:
 
 - `time_alignment`: choose one roadway-global time lag within a bounded
@@ -130,6 +130,12 @@ enabled together or separately:
   position. Temporal phase is discarded, but the position axis is retained.
   A GT-derived power threshold excludes wave-free numerical noise while still
   scoring strong extra simulated oscillations.
+- `welch_coherence`: calculate Welch 2-D magnitude-squared coherence inside
+  fixed, overlapping roadway windows. This tolerates a consistent temporal
+  phase offset while retaining coarse roadway localization. The primary score
+  is `1 -` power-weighted coherence; GT wave-power coverage is reported
+  separately because coherence is amplitude-insensitive and weakly identified
+  when simulated wave power is absent.
 
 For the 32-rollout Scene 3 archive, evaluate westbound with the default
 ±10-second alignment bound and 0–0.25 Hz spectral band:
@@ -138,7 +144,7 @@ For the 32-rollout Scene 3 archive, evaluate westbound with the default
 python -m eval.macro_metrics.wave_metrics \
   analysis/macro_metrics/scene3_coef0p068_vm_smoke/scene3_rl_i24_coef0p068_fields.npz \
   --direction wb \
-  --metrics time_alignment temporal_psd
+  --metrics time_alignment temporal_psd welch_coherence
 ```
 
 Use only one metric by passing a single name after `--metrics`. The outputs
@@ -146,5 +152,9 @@ include per-rollout JSON and CSV, an ensemble summary figure, and a separate
 GT plus metric-ranked best/median/worst field panel for each selected metric.
 The alignment panel adds aligned speed-deficit residuals and lag-search
 curves; the PSD panel adds position-frequency spectra and spectral-error maps.
+The coherence panel adds localized wave-power and coherence maps. The default
+20-second Welch window stepped by 5 seconds yields ten temporal segments for
+the 65-second Scene 3 field; 16-bin spatial windows remain fixed to roadway
+position and overlap by eight bins.
 The evaluator automatically joins smoothed directional velocity MAPE from
 `summary.json` when that file is beside the field archive.

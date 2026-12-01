@@ -26,6 +26,7 @@ from eval.macro_metrics.speed_field import (
 from eval.macro_metrics.temporal_psd import compare_position_temporal_psd
 from eval.macro_metrics.time_alignment import align_speed_fields
 from eval.macro_metrics.velocity_mape import _rollout_seed, _worker_count
+from eval.macro_metrics.welch_coherence import compare_localized_welch_coherence
 
 
 def _track(track_id, start, count, direction=1, flags=()):
@@ -216,6 +217,53 @@ class WaveMetricTest(unittest.TestCase):
         self.assertGreater(displaced_result.log_psd_mae_db, 2.0)
         self.assertGreater(displaced_result.log_psd_rmse_db, 10.0)
         self.assertLess(displaced_result.spectral_cosine_similarity, 0.5)
+
+    def test_localized_welch_coherence_handles_lag_power_and_position(self):
+        options = {
+            "temporal_window_seconds": 16.0,
+            "temporal_step_seconds": 4.0,
+            "spatial_window_bins": 6,
+            "spatial_step_bins": 2,
+        }
+        identity = compare_localized_welch_coherence(
+            self.ground_truth, self.ground_truth, **options
+        )
+        self.assertLess(identity.coherence_distance, 1.0e-12)
+        self.assertAlmostEqual(identity.gt_wave_power_coverage, 1.0)
+
+        delayed = np.full_like(self.ground_truth, self.free_flow)
+        delayed[:, 4:] = self.ground_truth[:, :-4]
+        delayed_result = compare_localized_welch_coherence(
+            self.ground_truth, delayed, **options
+        )
+        self.assertLess(delayed_result.coherence_distance, 0.05)
+
+        displaced = np.full_like(self.ground_truth, self.free_flow)
+        displaced[1:] = delayed[:-1]
+        displaced_result = compare_localized_welch_coherence(
+            self.ground_truth, displaced, **options
+        )
+        self.assertGreater(
+            displaced_result.coherence_distance,
+            delayed_result.coherence_distance + 0.1,
+        )
+
+        wave_free = np.full_like(self.ground_truth, self.free_flow)
+        wave_free_result = compare_localized_welch_coherence(
+            self.ground_truth, wave_free, **options
+        )
+        self.assertGreater(wave_free_result.coherence_distance, 0.99)
+        self.assertEqual(wave_free_result.gt_wave_power_coverage, 0.0)
+
+        with self.assertRaisesRegex(ValueError, "at least two temporal segments"):
+            compare_localized_welch_coherence(
+                self.ground_truth,
+                self.ground_truth,
+                temporal_window_seconds=64.0,
+                temporal_step_seconds=4.0,
+                spatial_window_bins=6,
+                spatial_step_bins=2,
+            )
 
 
 class DiagnosticVideoTest(unittest.TestCase):

@@ -13,9 +13,13 @@ import numpy as np
 
 from .temporal_psd import TemporalPSDResult, compare_position_temporal_psd
 from .time_alignment import TimeAlignmentResult, align_speed_fields
+from .welch_coherence import (
+    WelchCoherenceResult,
+    compare_localized_welch_coherence,
+)
 
 
-METRICS = ("time_alignment", "temporal_psd")
+METRICS = ("time_alignment", "temporal_psd", "welch_coherence")
 DIRECTIONS = {"wb": "westbound", "eb": "eastbound"}
 
 
@@ -142,6 +146,7 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
         plot_temporal_psd_diagnostics,
         plot_time_alignment_diagnostics,
         plot_wave_metric_summary,
+        plot_welch_coherence_diagnostics,
     )
 
     with np.load(args.fields) as archive:
@@ -179,6 +184,7 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
     )
     time_results: list[TimeAlignmentResult] = []
     psd_results: list[TemporalPSDResult] = []
+    coherence_results: list[WelchCoherenceResult] = []
     rows: list[dict[str, Any]] = []
     for rollout, simulation in enumerate(simulations):
         row: dict[str, Any] = {"rollout": rollout}
@@ -207,6 +213,21 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
             )
             psd_results.append(result)
             row["temporal_psd"] = result.summary()
+        if "welch_coherence" in args.metrics:
+            result = compare_localized_welch_coherence(
+                ground_truth,
+                simulation,
+                time_bin_seconds=time_bin_seconds,
+                reference_quantile=args.reference_quantile,
+                max_frequency_hz=args.max_frequency_hz,
+                temporal_window_seconds=args.coherence_window_seconds,
+                temporal_step_seconds=args.coherence_step_seconds,
+                spatial_window_bins=args.coherence_spatial_window_bins,
+                spatial_step_bins=args.coherence_spatial_step_bins,
+                min_mode_power_fraction=args.coherence_min_mode_power_fraction,
+            )
+            coherence_results.append(result)
+            row["welch_coherence"] = result.summary()
         rows.append(row)
 
     output_prefix = args.output_prefix or _default_output_prefix(
@@ -232,6 +253,17 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
             "temporal_window": args.temporal_window,
             "min_position_power_fraction": args.min_position_power_fraction,
             "log_power_floor_fraction": args.log_power_floor_fraction,
+            "coherence_window_seconds": args.coherence_window_seconds,
+            "coherence_step_seconds": args.coherence_step_seconds,
+            "coherence_spatial_window_bins": args.coherence_spatial_window_bins,
+            "coherence_spatial_step_bins": args.coherence_spatial_step_bins,
+            "coherence_min_mode_power_fraction": (
+                args.coherence_min_mode_power_fraction
+            ),
+            "coherence_definition": (
+                "position-localized Welch 2-D magnitude-squared coherence; "
+                "distance = 1 - power-weighted coherence"
+            ),
             "spatial_alignment": "fixed; position is never shifted",
         },
         "aggregate": _aggregate(rows),
@@ -278,6 +310,20 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
                 position_edges=position_edges,
             )
             result_payload["outputs"]["temporal_psd_figure"] = str(psd_figure)
+        if coherence_results:
+            coherence_figure = Path(f"{output_prefix}_welch_coherence.png")
+            representative["welch_coherence"] = plot_welch_coherence_diagnostics(
+                coherence_results,
+                coherence_figure,
+                rollout_ids=rollout_ids,
+                ground_truth_speed=ground_truth,
+                simulated_speed=simulations,
+                time_edges=time_edges,
+                position_edges=position_edges,
+            )
+            result_payload["outputs"]["welch_coherence_figure"] = str(
+                coherence_figure
+            )
     result_payload["representative"] = representative
     with json_path.open("w") as file:
         json.dump(result_payload, file, indent=2)
@@ -315,6 +361,17 @@ def parser() -> argparse.ArgumentParser:
         "--min-position-power-fraction", type=float, default=0.01
     )
     argument_parser.add_argument("--log-power-floor-fraction", type=float, default=1.0e-6)
+    argument_parser.add_argument("--coherence-window-seconds", type=float, default=20.0)
+    argument_parser.add_argument("--coherence-step-seconds", type=float, default=5.0)
+    argument_parser.add_argument(
+        "--coherence-spatial-window-bins", type=int, default=16
+    )
+    argument_parser.add_argument(
+        "--coherence-spatial-step-bins", type=int, default=8
+    )
+    argument_parser.add_argument(
+        "--coherence-min-mode-power-fraction", type=float, default=1.0e-4
+    )
     argument_parser.add_argument("--no-plots", action="store_true")
     return argument_parser
 
