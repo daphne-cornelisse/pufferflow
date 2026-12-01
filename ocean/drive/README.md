@@ -24,6 +24,8 @@ Run the native Protein curriculum sweep with `./puffer sweep config/curriculum.i
 
 ## Expert replay and behavioral cloning
 
+The [offline guide](offline/README.md) contains the training commands. The [anchor audit](offline/assets/README.md) reports the mixed I-24 and WOMD checkpoint’s results.
+
 Build the normal Drive executable as above. The offline input is a directory of PufferDrive trajectory binaries (`map_*.bin` from the PufferDrive WOMD or I-24 exporter). Each file contains the logged actor positions, velocities, headings, validity flags, goals, and road geometry. For full-length I-24 data from the copied PufferFlow converters, follow [the utility commands](../../utils/README.md). If starting with WOMD JSON, the source checkout's `utils/womd.py --data_folder JSON_DIR --output_dir MAP_DIR` produces this format. The native commands take new output paths.
 
 ```bash
@@ -54,3 +56,13 @@ The I-24 full-length calibration used the following paired mean ADE values in me
 **Anchor.** `bc-train DATASET CHECKPOINT [EPOCHS] [cpu|cuda]` trains PufferFlow's feed-forward anchor architecture on the port's observations. It standardizes features using training rows only, applies three 704-unit ReLU layers, and predicts two 257-class categorical distributions. Adam minimizes the summed acceleration and steering cross-entropies with batch size 1,024 and learning rate 0.001. The default is ten epochs, with CUDA when available. The checkpoint is the epoch with the lowest held-out summed negative log-likelihood (NLL). The TorchScript export includes normalization and accepts float32 observations shaped `[B, 1575]`, returning acceleration and steering **logits** in that order. Loading with `torch::jit::load` and applying softmax per head gives the frozen anchor distributions. Training checks both reloaded heads against the in-memory model before publishing a checkpoint.
 
 The three-epoch CPU run on WOMD 1k used 608,900 training examples from 905 scenes and 59,037 validation examples from 95 scenes. Epoch 1 had the best validation NLL (7.762, versus 8.244 for constant smoothed training-set action frequencies). Its exact-bin validation accuracies were 4.20% for acceleration and 24.48% for steering. These are supervised metrics. Evaluating the learned anchor in closed-loop driving is a separate experiment.
+
+### I-24 anchor-regularized self-play
+
+The curriculum overlay enables the frozen I-24 BC anchor. For a single run with this overlay, use:
+
+```bash
+DRIVE_SWEEP_CONFIG=config/curriculum.ini ./puffer train --train.total_timesteps=3000000000
+```
+
+The trainer verifies the checkpoint's action-bin values against the simulator before starting. It evaluates the anchor on observations from the RL rollout, using the anchor's training-time conditioning for its own inputs. PPO receives the sum of the per-head forward KL divergences from the frozen anchor to the current policy, averaged over active transitions and weighted by `train.anchor_coef`. The logs contain the unweighted `losses/anchor_kl`, the weighted `losses/reg_loss`, and the combined `losses/total`. A coefficient of zero disables anchor inference.

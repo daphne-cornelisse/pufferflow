@@ -1,4 +1,4 @@
-#include "drive.h"
+#include "../drive.h"
 #include "offline_api.h"
 #include <algorithm>
 #include <cctype>
@@ -114,7 +114,7 @@ int prepare_drive_data(const fs::path &maps,const fs::path &out,bool prepare) {
             // Stable across directory order and dataset size.
             int scene=recording.empty()?0:recording.at(id);
             if (!scene && id.rfind("i24",0)==0)
-                throw std::runtime_error("Use scripts/drive_i24_maps.py for full tracks and source recording IDs");
+                throw std::runtime_error("Use ocean/drive/offline/drive_i24_maps.py for full tracks and source recording IDs");
             bool held_out=scene ? scene==3 : validation_scene(id);
             OfflineStats stats{};
             if (drive_offline_scene(path.c_str(),csv.get(),held_out?validation.get():train.get(),

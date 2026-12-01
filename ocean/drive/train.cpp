@@ -1,5 +1,6 @@
 #include "policy.h"
 #include "learner.h"
+#include "offline/frozen_anchor.h"
 #include "drive.h"
 #include "train_result.h"
 #include <filesystem>
@@ -231,7 +232,7 @@ struct NativeLearner {
 };
 
 double update(DrivePolicy &p, NativeLearner &learner, Batch &b, Dict *cfg,
-              float lr, float entropy, Metrics &stats, std::ostream &row, int epoch) {
+              float lr, float entropy, FrozenAnchor *anchor, Metrics &stats, std::ostream &row, int epoch) {
     auto start = Clock::now();
     int rows = b.value.size(0), horizon = b.value.size(1);
     int mb = dict_get(cfg,"minibatch_size")/horizon;
@@ -239,7 +240,7 @@ double update(DrivePolicy &p, NativeLearner &learner, Batch &b, Dict *cfg,
     int batches = dict_get(cfg,"replay_ratio")*rows/mb;
     TORCH_CHECK(batches>0);
     auto losses = torch::zeros({9},b.value.options());
-    std::vector<Tensor> diagnostics, targets, residuals;
+    std::vector<Tensor> diagnostics, targets, residuals, anchor_kls;
     for (int i=0; i<batches; i++) {
         int offset = i*mb%rows;
         auto slice = [&](Tensor x,int dim=0) {
@@ -270,7 +271,13 @@ double update(DrivePolicy &p, NativeLearner &learner, Batch &b, Dict *cfg,
         residuals.push_back((ret-value.detach()).flatten());
         stats["performance/train_misc"] += elapsed(stage);
         stage=Clock::now();
-        torch::autograd::backward({logits,value},{dl,dv});
+        if (anchor) {
+            auto kl=anchor->kl(slice(b.obs),logits,slice(b.mask));
+            anchor_kls.push_back(kl.detach());
+            torch::autograd::backward({logits,value,kl*anchor->coef},{dl,dv,Tensor()});
+        } else {
+            torch::autograd::backward({logits,value},{dl,dv});
+        }
         learner.step(lr,dict_get(cfg,"max_grad_norm"));
         stats["performance/learn"] += elapsed(stage);
     }
@@ -293,6 +300,14 @@ double update(DrivePolicy &p, NativeLearner &learner, Batch &b, Dict *cfg,
         }
     }
     stats["losses/reg_loss"]=0;
+    if (anchor) {
+        double kl=torch::stack(anchor_kls).mean().item<double>();
+        TORCH_CHECK(std::isfinite(kl),"Nonfinite anchor KL");
+        stats["losses/anchor_kl"]=kl;
+        stats["anchor_coef"]=anchor->coef;
+        stats["losses/reg_loss"]=anchor->coef*kl;
+        stats["losses/total"]+=stats["losses/reg_loss"];
+    }
     stats["performance/train"]=elapsed(start);
     return abs_mean;
 }
@@ -332,7 +347,7 @@ int drive_bc_command(int argc,char **argv);
 
 int main(int argc, char **argv) {
     if (argc>1 && (std::string(argv[1])=="ade" || std::string(argv[1])=="bc-prepare" ||
-                   std::string(argv[1])=="bc-train")) return drive_bc_command(argc,argv);
+                   std::string(argv[1])=="bc-train" || std::string(argv[1])=="bc-continue")) return drive_bc_command(argc,argv);
     if (argc>=3 && std::string(argv[1])=="sweep") {
         argv[1] = argv[0];
         argv[0] = (char *)"build/drive_sweep";
@@ -421,6 +436,14 @@ int main(int argc, char **argv) {
 #else
     TORCH_CHECK(device.is_cuda(),"The PufferLib 5 learner requires CUDA");
     TORCH_CHECK(std::string(dict_get_str(cfg,"optimizer"))=="muon","Drive uses the native Muon optimizer");
+    double anchor_coef=dict_get(cfg,"anchor_coef");
+    TORCH_CHECK(std::isfinite(anchor_coef) && anchor_coef>=0,"Invalid anchor coefficient");
+    std::optional<FrozenAnchor> anchor;
+    if (anchor_coef>0) {
+        auto path=dict_get_str(cfg,"anchor_path");
+        anchor.emplace(path,anchor_coef,device);
+        std::cerr<<"Frozen anchor "<<path<<" coef="<<anchor_coef<<std::endl;
+    }
     NativeLearner learner(policy,dict_get(cfg,"momentum"));
     long budget = dict_get(cfg,"total_timesteps"), steps = 0;
     int horizon = dict_get(cfg,"horizon"), density = dict_get(env,"spawn_agents");
@@ -475,7 +498,7 @@ int main(int argc, char **argv) {
         for (auto &buffer : f) buffer->collect(log);
         std::ostringstream row;
         row << "{\"agent_steps\":" << steps << ",\"epoch\":" << epoch+1;
-        double adv = update(policy,learner,b,cfg,current_lr,entropy,stats,row,epoch);
+        double adv = update(policy,learner,b,cfg,current_lr,entropy,anchor ? &*anchor : nullptr,stats,row,epoch);
         row
             << ",\"losses/adv_abs_mean\":" << adv << ",\"curriculum/episode_length\":" << length
             << ",\"curriculum/agents_per_map\":" << density;

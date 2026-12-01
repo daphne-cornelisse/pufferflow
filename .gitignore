@@ -207,3 +207,6 @@ vendor/fast-nle/
 /drive
 /puffer
 /logs/
+
+# Generated offline audit files live in the local workspace.
+/ocean/drive/offline/assets/

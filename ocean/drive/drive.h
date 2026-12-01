@@ -55,6 +55,7 @@ struct Env {
 };
 
 Env *my_vec_init(int *count, int *starts, int *counts, Dict *vec, Dict *kwargs);
+void drive_action_values(float *accel, float *steer);
 void drive_bind_observations(Env *env, float *observations);
 void drive_record_frame(Env *env, const char *path);
 void drive_set_length(Env *env, int length);

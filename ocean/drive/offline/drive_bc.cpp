@@ -8,7 +8,7 @@
 #include <string>
 #include <unistd.h>
 #include <vector>
-#include "../ocean/drive/dimensions.h"
+#include "../dimensions.h"
 
 namespace fs=std::filesystem;
 int prepare_drive_data(const fs::path&,const fs::path&,bool);

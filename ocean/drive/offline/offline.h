@@ -57,6 +57,27 @@ static int track_ade(Drive *env, int index, double *continuous, double *discrete
     return count;
 }
 
+static void offline_init_observations(Drive *env,float target_speed,float collision,float offroad,float goal) {
+    init_grid_map(env);
+    env->grid_map->vision_range=21;
+    init_neighbor_offsets(env);
+    cache_neighbor_offsets(env);
+    // The online fleet observation uses the nearest 31 when a scene has
+    // more than 32 actors. No spawned cars or synthetic motion are used.
+    env->spawn_agents=1;
+    env->active_agent_count=env->num_objects;
+    env->active_agent_indices=calloc(env->num_objects,sizeof(int));
+    env->observations=calloc((size_t)env->num_objects*OBS_SIZE,sizeof(float));
+    for (int i=0;i<env->num_objects;i++) {
+        Entity *e=env->entities+i;
+        env->active_agent_indices[i]=i;
+        e->cruise_target=target_speed;
+        e->reward_goal_cond=goal;
+        e->reward_collision_cond=collision;
+        e->reward_offroad_cond=offroad;
+    }
+}
+
 int drive_offline_scene(const char *path, FILE *tracks, FILE *examples,
                         int focal_only, float target_speed, float collision, float offroad, float goal,
                         OfflineStats *stats) {
@@ -83,24 +104,7 @@ int drive_offline_scene(const char *path, FILE *tracks, FILE *examples,
         if (frames<e->array_size) frames=e->array_size;
     }
     if (examples && frames) {
-        init_grid_map(&env);
-        env.grid_map->vision_range=21;
-        init_neighbor_offsets(&env);
-        cache_neighbor_offsets(&env);
-        // The online fleet observation uses the nearest 31 when a scene has
-        // more than 32 actors. No spawned cars or synthetic motion are used.
-        env.spawn_agents=1;
-        env.active_agent_count=env.num_objects;
-        env.active_agent_indices=calloc(env.num_objects,sizeof(int));
-        env.observations=calloc((size_t)env.num_objects*OBS_SIZE,sizeof(float));
-        for (int i=0;i<env.num_objects;i++) {
-            Entity *e=env.entities+i;
-            env.active_agent_indices[i]=i;
-            e->cruise_target=target_speed;
-            e->reward_goal_cond=goal;
-            e->reward_collision_cond=collision;
-            e->reward_offroad_cond=offroad;
-        }
+        offline_init_observations(&env,target_speed,collision,offroad,goal);
         for (int t=0;t+1<frames;t++) {
             for (int i=0;i<env.num_objects;i++) {
                 Entity *e=env.entities+i;

@@ -1,5 +1,11 @@
 #include "simulation.h"
 
+void drive_action_values(float *accel,float *steer) {
+    init_action_space();
+    memcpy(accel, ACCELERATION_VALUES, sizeof(ACCELERATION_VALUES));
+    memcpy(steer, STEERING_VALUES, sizeof(STEERING_VALUES));
+}
+
 static void init_scene(Env *env, Dict *kwargs, int cars, int map) {
     Drive *s = calloc(1, sizeof(*s));
     env->sim = s;
@@ -125,4 +131,4 @@ void drive_bind_observations(Env *env, float *observations) {
     env->external_observations = 1;
 }
 
-#include "offline.h"
+#include "offline/offline.h"

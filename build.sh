@@ -157,7 +157,7 @@ if [ "$ENV" = drive ]; then
         fi
         "${CXX:-clang++}" -std=c++17 -O2 -fopenmp -I. -Isrc "${INCLUDES[@]}" \
             -isystem "$LIBTORCH/include" -isystem "$LIBTORCH/include/torch/csrc/api/include" \
-            ocean/drive/train.cpp ocean/drive/bc.cpp ocean/drive/bc_data.cpp "$EXTRA_SRC" "$RAYLIB_A" -L"$LIBTORCH/lib" \
+            ocean/drive/train.cpp ocean/drive/offline/bc.cpp ocean/drive/offline/bc_data.cpp "$EXTRA_SRC" "$RAYLIB_A" -L"$LIBTORCH/lib" \
             -Wl,-rpath,"$LIBTORCH/lib" -Wl,--no-as-needed -ltorch -ltorch_cpu -lc10 "${DRIVE_CUDA[@]}" \
             -lpthread -ldl -lm -o "${OUT:-puffer}"
         exit 0
