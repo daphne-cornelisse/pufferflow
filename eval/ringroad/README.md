@@ -38,7 +38,11 @@ python -m eval.ringroad.cli score --output-dir analysis/ringroad/default
 python -m eval.ringroad.cli plot --output-dir analysis/ringroad/default
 ```
 
-Add `--animate` to `run` or `plot` to render `ring_road_jams.gif`.
+Add `--animate` to `run` or `plot` to render `ring_road_jams.gif`. The GIF uses
+the same 3×3 variant ordering as `speed_fields.png`, a shared simulation clock
+and speed scale, and fixed ring orientation, so the two artifacts can be
+compared panel by panel. The `plot` command reuses saved trajectories and does
+not rerun simulation.
 
 ## Extracted baseline and explicit corrections
 

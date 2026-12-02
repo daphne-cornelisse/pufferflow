@@ -10,6 +10,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.animation import FuncAnimation, PillowWriter
+from matplotlib.colors import Normalize
 
 try:
     import seaborn as sns
@@ -45,6 +46,20 @@ from .simulation import RingRoadResult, RingRoadVariant
 
 DPI = 100
 FIELD_CMAP = "RdYlGn"
+
+# Qualitative experimental prior used only to color the comparison bars.  It
+# is intentionally independent of every metric value shown in the figure.
+PATTERN_SIMILARITY = {
+    "reference": 1.00,
+    "shifted_start": 0.90,
+    "faster": 0.70,
+    "slower": 0.70,
+    "three_waves": 0.45,
+    "one_wave": 0.40,
+    "heavy_congestion": 0.10,
+    "counter_wave": 0.05,
+    "no_wave": 0.00,
+}
 
 
 def _style() -> None:
@@ -159,13 +174,18 @@ def plot_metric_comparison(
     row_by_key = {str(row["variant_key"]): row for row in rows}
     labels = [variant.label for variant in variants]
     y = np.arange(len(variants))
-    colors = sns.color_palette(n_colors=len(variants))
+    similarity = np.asarray(
+        [PATTERN_SIMILARITY.get(variant.key, 0.5) for variant in variants]
+    )
+    similarity_norm = Normalize(0.0, 1.0)
+    similarity_cmap = plt.get_cmap("RdBu")
+    colors = similarity_cmap(similarity_norm(similarity))
     column_count = 3
     row_count = int(np.ceil(len(PRIMARY_METRICS) / column_count))
     fig, axes = plt.subplots(
         row_count,
         column_count,
-        figsize=(18.0, 5.3 * row_count),
+        figsize=(18.0, 5.7 * row_count),
         constrained_layout=False,
         squeeze=False,
     )
@@ -198,7 +218,7 @@ def plot_metric_comparison(
         unused_ax.axis("off")
     fig.text(
         0.12,
-        0.12,
+        0.135,
         "Production metrics",
         va="top",
         fontsize=12,
@@ -206,7 +226,7 @@ def plot_metric_comparison(
     )
     fig.text(
         0.12,
-        0.095,
+        0.11,
         "Velocity MAPE compares cells directly.\n"
         "Bounded alignment permits only a global ±10 s time lag.\n"
         "Position-resolved PSD discards temporal phase at each position.\n"
@@ -217,7 +237,7 @@ def plot_metric_comparison(
     )
     fig.text(
         0.56,
-        0.12,
+        0.135,
         "Legacy notebook metrics",
         va="top",
         fontsize=12,
@@ -225,7 +245,7 @@ def plot_metric_comparison(
     )
     fig.text(
         0.56,
-        0.095,
+        0.11,
         "2-D log-PSD discards both time and spatial phase.\n"
         "Welch 2-D coherence measures phase locking and may be\n"
         "unstable or uninformative when wave power is weak.",
@@ -233,8 +253,20 @@ def plot_metric_comparison(
         fontsize=10,
         linespacing=1.5,
     )
+    colorbar_axis = fig.add_axes((0.35, 0.19, 0.30, 0.014))
+    colorbar = fig.colorbar(
+        plt.cm.ScalarMappable(norm=similarity_norm, cmap=similarity_cmap),
+        cax=colorbar_axis,
+        orientation="horizontal",
+    )
+    colorbar.set_ticks((0.0, 0.5, 1.0))
+    colorbar.set_ticklabels(("Dissimilar", "Intermediate", "Similar"))
+    colorbar.set_label(
+        "Qualitative pattern similarity (scenario design; not a metric output)",
+        labelpad=4,
+    )
     fig.subplots_adjust(
-        left=0.11, right=0.985, bottom=0.19, top=0.92, hspace=0.28, wspace=0.62
+        left=0.11, right=0.985, bottom=0.27, top=0.92, hspace=0.28, wspace=0.62
     )
     fig.suptitle(
         "Macro-metric comparison across ring-road variants",
@@ -458,7 +490,7 @@ def render_ring_animation(
     *,
     frames_per_second: int = 15,
 ) -> Path:
-    """Render the notebook's six-panel vehicle animation when explicitly asked."""
+    """Render synchronized rings in the same panel order as the speed fields."""
 
     _style()
     column_count = 3 if len(variants) == 9 else min(4, len(variants))
@@ -478,9 +510,20 @@ def render_ring_animation(
     used_axes = axes.ravel()[: len(variants)]
     for ax, variant in zip(used_axes, variants):
         result = results[variant.key]
-        ax.plot(np.cos(theta_road), np.sin(theta_road), color="#cccccc", lw=6)
         ax.plot(
-            np.cos(theta_road), np.sin(theta_road), color="#888888", lw=1, ls="--"
+            np.cos(theta_road),
+            np.sin(theta_road),
+            color="#cccccc",
+            lw=6,
+            zorder=1,
+        )
+        ax.plot(
+            np.cos(theta_road),
+            np.sin(theta_road),
+            color="#888888",
+            lw=1,
+            ls="--",
+            zorder=2,
         )
         theta = 2.0 * np.pi * result.trajectory_position_m[0] / result.config.circumference_m
         scatter = ax.scatter(
@@ -493,6 +536,15 @@ def render_ring_animation(
             s=42,
             edgecolors="black",
             linewidths=0.35,
+            zorder=4,
+        )
+        ax.plot(
+            [1.0, 1.11],
+            [0.0, 0.0],
+            color="#333333",
+            linewidth=1.4,
+            solid_capstyle="round",
+            zorder=5,
         )
         scatters.append(scatter)
         ax.set_title(variant.label)
@@ -504,7 +556,11 @@ def render_ring_animation(
         ax.axis("off")
     colorbar = fig.colorbar(scatters[0], ax=used_axes.tolist(), shrink=0.75)
     colorbar.set_label("Vehicle speed (km/h)")
-    title = fig.suptitle("Synthetic ring-road trajectories — t = 0 s", fontweight="bold")
+    title = fig.suptitle(
+        "Synthetic ring-road trajectories — t = 0 s\n"
+        "Position x = 0 at right-hand tick; x increases counterclockwise",
+        fontweight="bold",
+    )
     frame_count = results[variants[0].key].trajectory_position_m.shape[0]
 
     def update(frame: int):
@@ -519,7 +575,10 @@ def render_ring_animation(
             scatter.set_offsets(np.column_stack((np.cos(theta), np.sin(theta))))
             scatter.set_array(result.trajectory_speed_kmh[frame])
         time_s = results[variants[0].key].time_s[frame]
-        title.set_text(f"Synthetic ring-road trajectories — t = {time_s:.0f} s")
+        title.set_text(
+            f"Synthetic ring-road trajectories — t = {time_s:.0f} s\n"
+            "Position x = 0 at right-hand tick; x increases counterclockwise"
+        )
         return [*scatters, title]
 
     animation = FuncAnimation(fig, update, frames=frame_count, interval=60, blit=False)
