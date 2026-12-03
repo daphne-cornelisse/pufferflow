@@ -45,6 +45,7 @@ def save_simulations(
         time_s=ordered[0].time_s,
         position_m=ordered[0].position_m,
         speed_mps=np.stack([result.speed_mps for result in ordered]),
+        trajectory_time_s=ordered[0].trajectory_time_s,
         trajectory_position_m=np.stack(
             [result.trajectory_position_m for result in ordered]
         ),
@@ -53,7 +54,7 @@ def save_simulations(
         ),
     )
     config_payload = {
-        "format_version": 1,
+        "format_version": 2,
         "speed_units": "m/s",
         "position_units": "m",
         "time_units": "s",
@@ -89,6 +90,7 @@ def load_simulations(
         time_s = archive["time_s"].copy()
         position_m = archive["position_m"].copy()
         speed = archive["speed_mps"].copy()
+        trajectory_time_s = archive["trajectory_time_s"].copy()
         trajectory_position = archive["trajectory_position_m"].copy()
         trajectory_speed = archive["trajectory_speed_mps"].copy()
     return {
@@ -97,6 +99,7 @@ def load_simulations(
             time_s=time_s.copy(),
             position_m=position_m.copy(),
             speed_mps=speed[index],
+            trajectory_time_s=trajectory_time_s.copy(),
             trajectory_position_m=trajectory_position[index],
             trajectory_speed_mps=trajectory_speed[index],
         )

@@ -1381,6 +1381,10 @@ static void car_paint(Drive* env, int i, Color* fill, Color* edge) {
         return;
     }
     *edge = BOX_EDGE;
+    if (env->control_mode == CONTROL_TEACHER_REPLAY) {
+        *fill = REPLAY_GREY;
+        return;
+    }
     if (i == env->selected_agent_idx) {
         *fill = EGO_BLUE;
         return;
@@ -1785,6 +1789,9 @@ static void draw_annulus(float x, float y, float inner, float outer,
 
 // Goal of the followed car. It stays after that car is parked.
 static void draw_sheet_goal(Drive* env) {
+    if (env->control_mode == CONTROL_TEACHER_REPLAY) {
+        return;
+    }
     int slot = env->selected_agent_idx;
     if (!env->entities || slot < 0 || slot >= env->active_agent_count) {
         return;
@@ -1809,6 +1816,9 @@ static void draw_sheet_goal(Drive* env) {
 
 // Logged pose of the followed car, under its controlled box.
 static void draw_sheet_ghosts(Drive* env) {
+    if (env->control_mode == CONTROL_TEACHER_REPLAY) {
+        return;
+    }
     if (!env->gt_x || env->gt_n <= 0 || env->gt_len <= 0) {
         return;
     }
@@ -1936,6 +1946,10 @@ static void puf_render_hud(Drive* env, Client* client) {
         DrawText("Checkpoint cannot be loaded, showing random behavior",
             10, 10, 20, CRIMSON);
     }
+    if (!puf_record_enabled()
+            && env->control_mode == CONTROL_TEACHER_REPLAY) {
+        DrawText("Teacher replay", 10, 10, 20, SAGE_INK);
+    }
     if (!puf_record_enabled()) {
         sim_transport_draw(env);
     }
@@ -1970,4 +1984,3 @@ void close_client(Client* client) {
     CloseWindow();
     free(client);
 }
-

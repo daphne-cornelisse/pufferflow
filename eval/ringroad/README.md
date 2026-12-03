@@ -38,6 +38,76 @@ python -m eval.ringroad.cli score --output-dir analysis/ringroad/default
 python -m eval.ringroad.cli plot --output-dir analysis/ringroad/default
 ```
 
+## PufferDrive scenarios
+
+The OVM still integrates at 50 Hz and the macro speed fields remain on their
+established 1-second clock. Each result now additionally contains canonical
+10 Hz per-vehicle trajectories with both endpoints, so a 150-second result has
+1,501 states from `t = 0.0` through `t = 150.0`.
+
+Export the saved trajectories as nine native PufferDrive maps:
+
+```bash
+python -m eval.ringroad.cli export-pufferdrive \
+  --output-dir analysis/ringroad/default \
+  --dataset-dir analysis/ringroad/pufferdrive
+```
+
+The dataset contains compact native binaries, JSON training trajectories, an
+SDC index, and `manifest.json`. The matching runtime configuration is
+`config/ringroad.ini`. It enables `continuous_route`, which keeps a logged car
+at its current pose and advances its navigation waypoint around the closed
+lane instead of removing or teleporting it at each goal. All 60 vehicles are
+policy controlled in the default rollout mode.
+
+The native GUI has two deliberately separate launch modes. Policy rollout is
+the default and advances every vehicle through PufferDrive dynamics:
+
+```bash
+./drive_gui --config=config/ringroad.ini
+```
+
+Teacher replay advances all 60 vehicles directly from their saved 10 Hz
+positions, headings, and velocities. It ignores policy checkpoints, action
+bins, collision response, and vehicle dynamics, so every displayed frame is
+the exported synthetic ground truth:
+
+```bash
+./drive_gui --config=config/ringroad.ini --env.control_mode=teacher_replay
+```
+
+In either mode, **New scene** cycles through the nine variants and
+`--env.map_id=N` opens a particular variant. Teacher vehicles are grey and the
+HUD is labeled `Teacher replay`; policy vehicles retain the blue rollout
+palette.
+
+Cartesian rollout positions must be projected back to periodic ring distance
+before macro scoring. The reusable calls are:
+
+```python
+from eval.ringroad.pufferdrive import (
+    cartesian_rollout_result,
+    pufferdrive_teacher_result,
+    score_cartesian_rollout,
+)
+```
+
+PufferDrive uses a discrete 257×257 acceleration/steering grid. A direct
+circle conversion puts the required curvature between steering bins and
+accumulates large open-loop drift. The exporter therefore makes a documented,
+deterministic kinematic adaptation: it selects a plausible compact-car
+wheelbase whose ring curvature is exactly representable and tracks OVM speeds
+with quantized, bounded acceleration commands. Each scenario and the manifest
+record the source-position and source-speed errors. Eight variants change by
+only millimeters per second in speed; the `faster` case exceeds PufferDrive's
+±16 m/s² longitudinal limit and consequently receives the largest correction.
+
+The counter-wave remains the exact reflected stress case requested for the
+macro experiment. Its PufferDrive map is directed clockwise so its poses,
+headings, and velocities are internally consistent. Both wave propagation and
+vehicle circulation are reversed; it is not labeled as an ordinary
+forward-driving congestion wave.
+
 Add `--animate` to `run` or `plot` to render `ring_road_jams.gif`. The GIF uses
 the same 3×3 variant ordering as `speed_fields.png`, a shared simulation clock
 and speed scale, and fixed ring orientation, so the two artifacts can be
@@ -48,6 +118,8 @@ not rerun simulation.
 
 - The final notebook implementation records 150 seconds after an 80-second
   burn-in at 1-second intervals (an earlier duplicated cell used 300 seconds).
+  Reusable results now also retain the same window at 10 Hz for PufferDrive;
+  the macro fields and legacy notebook comparisons stay at 1 Hz.
 - The final notebook coherence settings are 50-second windows stepped by 15
   seconds (an earlier cell used 80/20). These final settings are the defaults.
 - The notebook mixed physical simulation units with km/h arrays. Saved arrays

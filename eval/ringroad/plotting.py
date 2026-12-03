@@ -561,7 +561,19 @@ def render_ring_animation(
         "Position x = 0 at right-hand tick; x increases counterclockwise",
         fontweight="bold",
     )
-    frame_count = results[variants[0].key].trajectory_position_m.shape[0]
+    reference = results[variants[0].key]
+    frame_stride = max(
+        1,
+        int(
+            round(
+                reference.config.sample_interval_s
+                / reference.config.trajectory_sample_interval_s
+            )
+        ),
+    )
+    animation_frames = np.arange(
+        0, reference.trajectory_position_m.shape[0] - 1, frame_stride
+    )
 
     def update(frame: int):
         for scatter, variant in zip(scatters, variants):
@@ -574,14 +586,16 @@ def render_ring_animation(
             )
             scatter.set_offsets(np.column_stack((np.cos(theta), np.sin(theta))))
             scatter.set_array(result.trajectory_speed_kmh[frame])
-        time_s = results[variants[0].key].time_s[frame]
+        time_s = reference.trajectory_time_s[frame]
         title.set_text(
             f"Synthetic ring-road trajectories — t = {time_s:.0f} s\n"
             "Position x = 0 at right-hand tick; x increases counterclockwise"
         )
         return [*scatters, title]
 
-    animation = FuncAnimation(fig, update, frames=frame_count, interval=60, blit=False)
+    animation = FuncAnimation(
+        fig, update, frames=animation_frames, interval=60, blit=False
+    )
     path = output_dir / "ring_road_jams.gif"
     path.parent.mkdir(parents=True, exist_ok=True)
     animation.save(path, writer=PillowWriter(fps=frames_per_second))

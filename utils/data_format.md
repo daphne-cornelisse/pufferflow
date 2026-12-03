@@ -14,7 +14,10 @@ Each dataset is `data/<name>/`. `config` `data_dir` points at that directory.
 
 ### Logs
 
-One step is 0.1 s. Both endpoints count. A log is 2 through 901 states (`DRIVE_LOG_MAX`). Waymo segments stay 91 states (9.0 s). An I24 scenario keeps its own length, capped at the longest scene clock, 90 s.
+One step is 0.1 s and both endpoints count. A log is 2 through 1501 states
+(`DRIVE_LOG_MAX`), allowing a complete 150-second synthetic ring-road episode.
+Waymo segments remain 91 states (9.0 s), and I24 scenarios retain their own
+901-state (90-second) converter cap.
 
 Every object in one binary shares that length. Object 0 is the self-driving car, a vehicle or a truck, and it is valid on every state. Its goal is the last valid logged position. `mark_as_expert` is 0, so the loader keeps the surrounding traffic. Distances in the logs are meters.
 

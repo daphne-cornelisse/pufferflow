@@ -72,6 +72,21 @@ PfHandle* pf_create_sim(const char* data_dir, int map_id, int num_agents,
     return h;
 }
 
+// Native logged-trajectory playback used by the GUI and focused replay tests.
+// The actor count must be large enough to retain every desired log track.
+PfHandle* pf_create_teacher_replay(const char* data_dir, int map_id,
+        int num_agents, int episode_length) {
+    PfHandle* h = (PfHandle*)calloc(1, sizeof(PfHandle));
+    assert(h);
+    h->kind = PF_SIM;
+    pf_fill(h, data_dir, map_id, num_agents, episode_length, 5.0f, 30.0f);
+    dict_set_str(&h->cfg, "control_mode", "teacher_replay");
+    puf_init(&h->off.drive, &h->cfg);
+    pf_bind(h);
+    puf_reset(&h->off.drive);
+    return h;
+}
+
 PfHandle* pf_create_scenario(const char* data_dir, int map_id,
         const char* json_path) {
     PfHandle* h = (PfHandle*)calloc(1, sizeof(PfHandle));
@@ -121,6 +136,11 @@ void pf_close(PfHandle* h) {
 
 void pf_reset(PfHandle* h, unsigned int seed) {
     if (h->kind == PF_SIM) {
+        if (h->off.drive.control_mode == CONTROL_TEACHER_REPLAY) {
+            (void)seed;
+            puf_reset(&h->off.drive);
+            return;
+        }
         offline_reset_sim(&h->off.drive, seed);
         return;
     }
@@ -131,6 +151,20 @@ void pf_reset(PfHandle* h, unsigned int seed) {
 void pf_step(PfHandle* h) {
     assert(h->kind == PF_SIM);
     offline_step_sim(&h->off.drive);
+}
+
+// Exercise the production Drive step for diagnostic scenario rollouts.
+void pf_drive_step(PfHandle* h) {
+    puf_step(&h->off.drive);
+}
+
+void pf_set_continuous_route(PfHandle* h, int enabled) {
+    h->off.drive.continuous_route = enabled != 0;
+}
+
+int pf_goals_completed(PfHandle* h, int i) {
+    assert(i >= 0 && i < h->off.drive.num_agents);
+    return h->off.drive.entities[i].goals_completed;
 }
 
 void pf_integrate(PfHandle* h, int stop_at_goal) {

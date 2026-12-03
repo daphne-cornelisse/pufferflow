@@ -8,11 +8,13 @@ from pathlib import Path
 from .artifacts import load_metrics
 from .experiment import (
     DEFAULT_OUTPUT_DIR,
+    export_saved_pufferdrive_dataset,
     plot_saved_experiment,
     run_default_experiment,
     score_saved_experiment,
     simulate_default_experiment,
 )
+from .pufferdrive import DEFAULT_PUFFERDRIVE_OUTPUT_DIR
 from .scoring import PRIMARY_METRICS
 
 
@@ -26,6 +28,7 @@ def _parser() -> argparse.ArgumentParser:
         ("simulate", "generate and save fields and trajectories"),
         ("score", "score an existing saved field archive"),
         ("plot", "regenerate figures from saved arrays and metrics"),
+        ("export-pufferdrive", "export saved 10 Hz trajectories to PufferDrive"),
     ):
         command = subparsers.add_parser(name, help=help_text)
         command.add_argument(
@@ -39,6 +42,16 @@ def _parser() -> argparse.ArgumentParser:
                 "--animate",
                 action="store_true",
                 help="also render the optional GIF (disabled by default)",
+            )
+        if name == "export-pufferdrive":
+            command.add_argument(
+                "--dataset-dir",
+                type=Path,
+                default=DEFAULT_PUFFERDRIVE_OUTPUT_DIR,
+                help=(
+                    "PufferDrive dataset directory "
+                    f"(default: {DEFAULT_PUFFERDRIVE_OUTPUT_DIR})"
+                ),
             )
     return parser
 
@@ -68,6 +81,11 @@ def main(argv: list[str] | None = None) -> int:
             print(path)
         if animation is not None:
             print(animation)
+    elif args.command == "export-pufferdrive":
+        paths = export_saved_pufferdrive_dataset(
+            args.output_dir, dataset_dir=args.dataset_dir
+        )
+        print(f"Exported {len(paths)} PufferDrive scenarios to {args.dataset_dir}")
     else:
         artifacts = run_default_experiment(
             args.output_dir, animate=args.animate

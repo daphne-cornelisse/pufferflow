@@ -24,9 +24,17 @@ class DriveRuntime:
             function.argtypes = args
 
         bind("pf_create_scenario", handle, [ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p])
+        bind(
+            "pf_create_teacher_replay",
+            handle,
+            [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int],
+        )
         bind("pf_close", None, [handle])
         bind("pf_reset", None, [handle, ctypes.c_uint])
         bind("pf_integrate", None, [handle, ctypes.c_int])
+        bind("pf_drive_step", None, [handle])
+        bind("pf_set_continuous_route", None, [handle, ctypes.c_int])
+        bind("pf_goals_completed", ctypes.c_int, [handle, ctypes.c_int])
         bind("pf_recompute", None, [handle])
         bind("pf_spawn_due", None, [handle])
         bind("pf_set_timestep", None, [handle, ctypes.c_int])
@@ -51,6 +59,16 @@ class DriveRuntime:
         )
         if not handle:
             raise RuntimeError("pf_create_scenario failed")
+        return handle
+
+    def create_teacher_replay(
+        self, data_dir: Path, map_id: int, agents: int, episode_length: int
+    ):
+        handle = self.lib.pf_create_teacher_replay(
+            str(data_dir).encode(), int(map_id), int(agents), int(episode_length)
+        )
+        if not handle:
+            raise RuntimeError("pf_create_teacher_replay failed")
         return handle
 
     def observations(self, handle) -> np.ndarray:

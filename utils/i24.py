@@ -70,7 +70,7 @@ MAX_SCENARIO_SECONDS = 90
 MAX_TRAJECTORY_STATES = MAX_SCENARIO_SECONDS * SAMPLE_HZ + 1
 # Scene 1's raw file runs about 114 s. Samples after this clock are unused.
 SCENE1_CLOCK_SECONDS = 90.0
-assert MAX_TRAJECTORY_STATES == DRIVE_LOG_MAX
+assert MAX_TRAJECTORY_STATES <= DRIVE_LOG_MAX
 HEADING_WINDOW_HALF_SECONDS = 0.5
 HEADING_MIN_RELIABLE_SPEED_MPS = 0.5
 # A track that drives this far against its carriageway is removed.

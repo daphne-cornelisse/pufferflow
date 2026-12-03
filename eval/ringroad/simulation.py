@@ -23,6 +23,7 @@ class RingRoadConfig:
     integration_step_s: float = 0.02
     burn_in_s: float = 80.0
     duration_s: float = 150.0
+    trajectory_sample_interval_s: float = 0.1
     sample_interval_s: float = 1.0
     spatial_bins: int = 24
     bottleneck_start_m: float | None = None
@@ -62,6 +63,7 @@ class RingRoadResult:
     time_s: np.ndarray
     position_m: np.ndarray
     speed_mps: np.ndarray
+    trajectory_time_s: np.ndarray
     trajectory_position_m: np.ndarray
     trajectory_speed_mps: np.ndarray
 
@@ -74,7 +76,7 @@ class RingRoadResult:
         return self.trajectory_speed_mps * 3.6
 
 
-def _validate_config(config: RingRoadConfig) -> tuple[int, int, int]:
+def _validate_config(config: RingRoadConfig) -> tuple[int, int, int, int]:
     positive = {
         "circumference_m": config.circumference_m,
         "vehicle_count": config.vehicle_count,
@@ -83,6 +85,7 @@ def _validate_config(config: RingRoadConfig) -> tuple[int, int, int]:
         "critical_headway_m": config.critical_headway_m,
         "integration_step_s": config.integration_step_s,
         "duration_s": config.duration_s,
+        "trajectory_sample_interval_s": config.trajectory_sample_interval_s,
         "sample_interval_s": config.sample_interval_s,
         "spatial_bins": config.spatial_bins,
     }
@@ -105,19 +108,41 @@ def _validate_config(config: RingRoadConfig) -> tuple[int, int, int]:
         if not 0.0 < config.bottleneck_speed_factor <= 1.0:
             raise ValueError("bottleneck_speed_factor must be in (0, 1]")
 
-    sample_steps_float = config.sample_interval_s / config.integration_step_s
-    sample_steps = int(round(sample_steps_float))
-    if not np.isclose(sample_steps_float, sample_steps):
-        raise ValueError("sample_interval_s must be an integer multiple of integration_step_s")
+    trajectory_steps_float = (
+        config.trajectory_sample_interval_s / config.integration_step_s
+    )
+    trajectory_steps = int(round(trajectory_steps_float))
+    if not np.isclose(trajectory_steps_float, trajectory_steps):
+        raise ValueError(
+            "trajectory_sample_interval_s must be an integer multiple of "
+            "integration_step_s"
+        )
+    field_stride_float = (
+        config.sample_interval_s / config.trajectory_sample_interval_s
+    )
+    field_stride = int(round(field_stride_float))
+    if not np.isclose(field_stride_float, field_stride):
+        raise ValueError(
+            "sample_interval_s must be an integer multiple of "
+            "trajectory_sample_interval_s"
+        )
     burn_steps_float = config.burn_in_s / config.integration_step_s
     burn_steps = int(round(burn_steps_float))
     if not np.isclose(burn_steps_float, burn_steps):
         raise ValueError("burn_in_s must be an integer multiple of integration_step_s")
-    sample_count_float = config.duration_s / config.sample_interval_s
-    sample_count = int(round(sample_count_float))
-    if not np.isclose(sample_count_float, sample_count):
+    field_count_float = config.duration_s / config.sample_interval_s
+    field_count = int(round(field_count_float))
+    if not np.isclose(field_count_float, field_count):
         raise ValueError("duration_s must be an integer multiple of sample_interval_s")
-    return burn_steps, sample_steps, sample_count
+    trajectory_intervals_float = (
+        config.duration_s / config.trajectory_sample_interval_s
+    )
+    trajectory_intervals = int(round(trajectory_intervals_float))
+    if not np.isclose(trajectory_intervals_float, trajectory_intervals):
+        raise ValueError(
+            "duration_s must be an integer multiple of trajectory_sample_interval_s"
+        )
+    return burn_steps, trajectory_steps, trajectory_intervals + 1, field_count
 
 
 def simulate_ring_road(config: RingRoadConfig = RingRoadConfig()) -> RingRoadResult:
@@ -128,7 +153,9 @@ def simulate_ring_road(config: RingRoadConfig = RingRoadConfig()) -> RingRoadRes
     explicit at plotting and legacy-metric boundaries.
     """
 
-    burn_steps, sample_steps, sample_count = _validate_config(config)
+    burn_steps, trajectory_steps, trajectory_count, field_count = _validate_config(
+        config
+    )
     vehicle_index = np.arange(config.vehicle_count, dtype=np.float64)
     positions = (
         vehicle_index * (config.circumference_m / config.vehicle_count)
@@ -159,14 +186,14 @@ def simulate_ring_road(config: RingRoadConfig = RingRoadConfig()) -> RingRoadRes
             )
         )
 
-    field_frames = np.empty((sample_count, config.spatial_bins), dtype=np.float64)
+    field_frames = np.empty((field_count, config.spatial_bins), dtype=np.float64)
     trajectory_positions = np.empty(
-        (sample_count, config.vehicle_count), dtype=np.float64
+        (trajectory_count, config.vehicle_count), dtype=np.float64
     )
     trajectory_speeds = np.empty_like(trajectory_positions)
-    total_steps = burn_steps + sample_count * sample_steps
-    frame = 0
-    for step in range(total_steps):
+
+    def integrate_once() -> None:
+        nonlocal positions, speeds
         headway = (np.roll(positions, -1) - positions) % config.circumference_m
         target_speed = optimal_velocity(headway)
         if config.bottleneck_start_m is not None:
@@ -187,9 +214,17 @@ def simulate_ring_road(config: RingRoadConfig = RingRoadConfig()) -> RingRoadRes
             positions + speeds * config.integration_step_s
         ) % config.circumference_m
 
-        if step >= burn_steps and (step - burn_steps) % sample_steps == 0:
-            trajectory_positions[frame] = positions
-            trajectory_speeds[frame] = speeds
+    for _ in range(burn_steps):
+        integrate_once()
+
+    field_stride = int(
+        round(config.sample_interval_s / config.trajectory_sample_interval_s)
+    )
+    field_frame = 0
+    for trajectory_frame in range(trajectory_count):
+        trajectory_positions[trajectory_frame] = positions
+        trajectory_speeds[trajectory_frame] = speeds
+        if trajectory_frame % field_stride == 0 and field_frame < field_count:
             order = np.argsort(positions)
             sorted_position = positions[order]
             sorted_speed = speeds[order]
@@ -203,18 +238,27 @@ def simulate_ring_road(config: RingRoadConfig = RingRoadConfig()) -> RingRoadRes
             extended_speed = np.concatenate(
                 ([sorted_speed[-1]], sorted_speed, [sorted_speed[0]])
             )
-            field_frames[frame] = np.interp(
+            field_frames[field_frame] = np.interp(
                 spatial_grid, extended_position, extended_speed
             )
-            frame += 1
+            field_frame += 1
+        if trajectory_frame + 1 < trajectory_count:
+            for _ in range(trajectory_steps):
+                integrate_once()
 
-    if frame != sample_count:
-        raise AssertionError(f"recorded {frame} frames, expected {sample_count}")
+    if field_frame != field_count:
+        raise AssertionError(
+            f"recorded {field_frame} field frames, expected {field_count}"
+        )
     return RingRoadResult(
         config=config,
-        time_s=np.arange(sample_count, dtype=np.float64) * config.sample_interval_s,
+        time_s=np.arange(field_count, dtype=np.float64) * config.sample_interval_s,
         position_m=spatial_grid,
         speed_mps=field_frames.T,
+        trajectory_time_s=(
+            np.arange(trajectory_count, dtype=np.float64)
+            * config.trajectory_sample_interval_s
+        ),
         trajectory_position_m=trajectory_positions,
         trajectory_speed_mps=trajectory_speeds,
     )
@@ -240,6 +284,7 @@ def reverse_wave_direction(
         time_s=reference.time_s.copy(),
         position_m=reference.position_m.copy(),
         speed_mps=reflected_field,
+        trajectory_time_s=reference.trajectory_time_s.copy(),
         trajectory_position_m=reflected_positions,
         trajectory_speed_mps=reference.trajectory_speed_mps.copy(),
     )

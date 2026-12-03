@@ -26,6 +26,7 @@ from .plotting import (
     plot_time_alignment_diagnostics,
     render_ring_animation,
 )
+from .pufferdrive import DEFAULT_PUFFERDRIVE_OUTPUT_DIR, write_pufferdrive_dataset
 from .scoring import PRIMARY_METRICS, score_experiment
 from .simulation import (
     RingRoadResult,
@@ -251,6 +252,19 @@ def plot_saved_experiment(
         render_ring_animation(output_dir, selected, results) if animate else None
     )
     return figures, animation
+
+
+def export_saved_pufferdrive_dataset(
+    output_dir: Path = DEFAULT_OUTPUT_DIR,
+    *,
+    dataset_dir: Path = DEFAULT_PUFFERDRIVE_OUTPUT_DIR,
+    variants: tuple[RingRoadVariant, ...] | None = None,
+) -> list[Path]:
+    """Export saved canonical trajectories as native PufferDrive scenarios."""
+
+    selected = default_variants() if variants is None else variants
+    results = load_simulations(output_dir, selected)
+    return write_pufferdrive_dataset(dataset_dir, selected, results)
 
 
 def run_default_experiment(

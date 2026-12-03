@@ -282,6 +282,9 @@ struct Env {
     float goal_speed;
     // Hold the logged goal. Training removes the car and can end early.
     int goal_stop;
+    // Logged cars keep their pose and receive the next lane goal on arrival.
+    // Intended for closed courses such as the synthetic ring road.
+    int continuous_route;
     int wosac_on;
     int wosac_fill;
     int wosac_rolls;
@@ -353,6 +356,7 @@ static void skip_bytes(FILE* file, long n) {
 #define CONTROL_WOSAC 2
 #define CONTROL_SDC_ONLY 3
 #define CONTROL_MIXED_PLAY 4
+#define CONTROL_TEACHER_REPLAY 5
 // PufferDrive keeps this many actors in a human-replay scene.
 #define REPLAY_ACTORS 32
 
@@ -368,6 +372,9 @@ static int drive_control_mode(const char* name) {
     }
     if (strcmp(name, "control_mixed_play") == 0) {
         return CONTROL_MIXED_PLAY;
+    }
+    if (strcmp(name, "teacher_replay") == 0) {
+        return CONTROL_TEACHER_REPLAY;
     }
     if (strcmp(name, "control_agents") == 0) {
         return CONTROL_AGENTS;
@@ -508,12 +515,14 @@ Entity* load_map_binary(const char* filename, Drive* env) {
     int type = head[2];
     int traj = head[3];
     assert(traj >= 2 && traj <= DRIVE_LOG_MAX);
-    int replay = env->control_mode == CONTROL_SDC_ONLY;
+    int replay = env->control_mode == CONTROL_SDC_ONLY
+        || env->control_mode == CONTROL_TEACHER_REPLAY;
     // Tracks invalid at init stay on the log. WOSAC and human-replay
     // do not. Room is the body slots left after the policy cars.
     int ghost_mode = env->replay_invalid
         && env->control_mode != CONTROL_SDC_ONLY
-        && env->control_mode != CONTROL_WOSAC;
+        && env->control_mode != CONTROL_WOSAC
+        && env->control_mode != CONTROL_TEACHER_REPLAY;
     int room = 0;
     if (ghost_mode) {
         room = DRIVE_AGENT_MAX - env->max_agents;
@@ -665,6 +674,7 @@ Entity* load_map_binary(const char* filename, Drive* env) {
             continue;
         }
         if (mode != CONTROL_SDC_ONLY && mode != CONTROL_WOSAC
+                && mode != CONTROL_TEACHER_REPLAY
                 && (cand_expert[i] || dist2[i] < min2)) {
             continue;
         }
@@ -1441,7 +1451,8 @@ static void load_world(Drive* env) {
     if (env->replay_x) {
         int len = env->replay_len;
         int nseries = env->spawn_n;
-        if (env->control_mode != CONTROL_SDC_ONLY) {
+        if (env->control_mode != CONTROL_SDC_ONLY
+                && env->control_mode != CONTROL_TEACHER_REPLAY) {
             nseries = env->ghost_n;
         }
         for (int s = 0; s < nseries; s++) {
@@ -2135,12 +2146,61 @@ static void replay_partners(Drive* env) {
     env->bins_ready = 0;
 }
 
+// Teacher replay is a visualization/reference mode, not a policy rollout.
+// Every retained actor is placed directly on its logged 10 Hz state. Actions,
+// collision response, and vehicle dynamics therefore cannot perturb the log.
+static void replay_teacher_frame(Drive* env, int frame) {
+    assert(env->control_mode == CONTROL_TEACHER_REPLAY);
+    assert(env->replay_x && env->replay_y && env->replay_h
+        && env->replay_vx && env->replay_vy && env->replay_v);
+    int live = frame >= 0 && frame < env->replay_len;
+    int count = env->spawn_n;
+    if (count > env->active_agent_count) {
+        count = env->active_agent_count;
+    }
+    for (int i = 0; i < env->active_agent_count; i++) {
+        Entity* e = &env->entities[i];
+        if (i >= count) {
+            continue;
+        }
+        int k = i * env->replay_len + frame;
+        if (!live || !env->replay_v[k]) {
+            e->x = INVALID_POSITION;
+            e->y = INVALID_POSITION;
+            e->vx = 0.0f;
+            e->vy = 0.0f;
+            e->valid = 0;
+            e->collision_state = NO_COLLISION;
+            e->offroad_state = 0;
+            continue;
+        }
+        e->x = env->replay_x[k];
+        e->y = env->replay_y[k];
+        e->z = 0.0f;
+        e->heading = env->replay_h[k];
+        e->heading_x = cosf(e->heading);
+        e->heading_y = sinf(e->heading);
+        e->vx = env->replay_vx[k];
+        e->vy = env->replay_vy[k];
+        e->vz = 0.0f;
+        e->valid = 1;
+        e->reached_goal = 0;
+        e->collision_state = NO_COLLISION;
+        e->offroad_state = 0;
+    }
+    env->bins_ready = 0;
+}
+
 void puf_reset(Drive* env) {
     env->timestep = 0;
     set_start_position(env);
     if (env->log_spawn) {
         place_logged(env);
-        replay_partners(env);
+        if (env->control_mode == CONTROL_TEACHER_REPLAY) {
+            replay_teacher_frame(env, env->init_steps);
+        } else {
+            replay_partners(env);
+        }
     } else {
         initialize_env(env);
     }
@@ -2330,6 +2390,75 @@ static int try_respawn_pose(Drive* env, int agent_idx, int want_new_goal,
     return 0;
 }
 
+// Closed-course goals describe route direction, not an open stopping point.
+// Choose the farthest lane node inside the configured band without truncating
+// the route at the next car; collision avoidance remains the policy's job.
+static int pick_continuous_goal(Drive* env, Entity* e) {
+    lane_reach(env, e->lane_node);
+    float lo2 = env->goal_distance_min * env->goal_distance_min;
+    float hi2 = env->goal_distance_max * env->goal_distance_max;
+    float best_path = -1.0f;
+    int best = -1;
+    for (int i = 0; i < env->lane_n; i++) {
+        float path = env->lane_dist[i];
+        if (path <= 0.0f) {
+            continue;
+        }
+        float dx = env->lane_x[i] - e->x;
+        float dy = env->lane_y[i] - e->y;
+        float d2 = dx * dx + dy * dy;
+        if (d2 < lo2 || d2 > hi2) {
+            continue;
+        }
+        if (dx * e->heading_x + dy * e->heading_y <= 0.0f) {
+            continue;
+        }
+        if (path > best_path) {
+            best_path = path;
+            best = i;
+        }
+    }
+    if (best < 0) {
+        return 0;
+    }
+    write_goal(e, env->lane_x[best], env->lane_y[best]);
+    return 1;
+}
+
+// Keep the current pose and choose another forward lane goal. Closed-course
+// logs use this instead of terminating or teleporting at each waypoint.
+static int advance_goal_from_pose(Drive* env, int agent_idx) {
+    Entity* e = &env->entities[agent_idx];
+    int old_node = e->lane_node;
+    int node = -1;
+    float best_d = 1.0e30f;
+    for (int i = 0; i < env->lane_n; i++) {
+        float dot = e->heading_x * env->lane_hx[i]
+            + e->heading_y * env->lane_hy[i];
+        if (dot <= LANE_HEADING_DOT) {
+            continue;
+        }
+        float dx = env->lane_x[i] - e->x;
+        float dy = env->lane_y[i] - e->y;
+        float d2 = dx * dx + dy * dy;
+        if (d2 <= best_d) {
+            best_d = d2;
+            node = i;
+        }
+    }
+    if (node < 0) {
+        return 0;
+    }
+    e->lane_node = node;
+    if (!pick_continuous_goal(env, e)) {
+        e->lane_node = old_node;
+        return 0;
+    }
+    e->goals_sampled++;
+    e->collided_this_goal = 0;
+    return 1;
+}
+
 static void respawn_agent(Drive* env, int agent_idx) {
     Entity* e = &env->entities[agent_idx];
     float ox = e->x;
@@ -2342,28 +2471,8 @@ static void respawn_agent(Drive* env, int agent_idx) {
     float gx = e->goal_position_x;
     float gy = e->goal_position_y;
     int onode = e->lane_node;
-    int node = -1;
-    float best_d = LANE_NODE_SNAP * LANE_NODE_SNAP;
-    for (int i = 0; i < env->lane_n; i++) {
-        float dot = ohx * env->lane_hx[i] + ohy * env->lane_hy[i];
-        if (dot <= LANE_HEADING_DOT) {
-            continue;
-        }
-        float dx = env->lane_x[i] - ox;
-        float dy = env->lane_y[i] - oy;
-        float d2 = dx * dx + dy * dy;
-        if (d2 <= best_d) {
-            best_d = d2;
-            node = i;
-        }
-    }
-    if (node >= 0) {
-        e->lane_node = node;
-        if (pick_forward_goal(env, e, agent_idx)) {
-            e->goals_sampled++;
-            e->collided_this_goal = 0;
-            return;
-        }
+    if (advance_goal_from_pose(env, agent_idx)) {
+        return;
     }
     if (try_respawn_pose(env, agent_idx, 1, gx, gy)
             || try_respawn_pose(env, agent_idx, 0, gx, gy)) {
@@ -2600,6 +2709,28 @@ static int logs_finished(Drive* env) {
 }
 
 void puf_step(Drive* env) {
+    if (env->control_mode == CONTROL_TEACHER_REPLAY) {
+        if (!env->entities || env->active_agent_count <= 0) {
+            return;
+        }
+        for (int i = 0; i < env->active_agent_count; i++) {
+            if (!env->agents[i].rewards) {
+                continue;
+            }
+            env->agents[i].rewards[0] = 0.0f;
+            env->agents[i].terminals[0] = 0.0f;
+        }
+        env->timestep++;
+        int frame = env->init_steps + env->timestep;
+        if (env->timestep >= env->episode_length
+                || frame >= env->replay_len) {
+            end_episode(env);
+            return;
+        }
+        replay_teacher_frame(env, frame);
+        compute_observations(env);
+        return;
+    }
     human_controls(env);
     if (!env->entities || env->active_agent_count <= 0) {
         return;
@@ -2612,7 +2743,8 @@ void puf_step(Drive* env) {
         env->agents[i].rewards[0] = 0;
         env->agents[i].terminals[0] = 0;
         int pad = env->entities[i].goals_sampled <= 0;
-        int done = env->entities[i].reached_goal && !env->goal_stop;
+        int done = env->entities[i].reached_goal
+            && !env->goal_stop && !env->continuous_route;
         if (env->log_spawn && (pad || done)) {
             env->agents[i].terminals[0] = 1;
         }
@@ -2757,7 +2889,18 @@ void puf_step(Drive* env) {
         float bonus = speed_bonus(env, agent);
         env->agents[i].rewards[0] += bonus;
         env->logs[i].episode_return += bonus;
-        if (arrived && env->log_spawn && env->goal_stop) {
+        if (arrived && env->log_spawn && env->continuous_route) {
+            if (!advance_goal_from_pose(env, i)) {
+                // A badly off-route policy can have no aligned lane node.
+                // Keep the episode alive and provide a forward recovery cue.
+                write_goal(
+                    agent,
+                    agent->x + agent->heading_x * env->goal_distance_max,
+                    agent->y + agent->heading_y * env->goal_distance_max);
+                agent->goals_sampled++;
+                agent->collided_this_goal = 0;
+            }
+        } else if (arrived && env->log_spawn && env->goal_stop) {
             agent->vx = 0.0f;
             agent->vy = 0.0f;
         } else if (arrived && env->log_spawn) {
@@ -2830,6 +2973,7 @@ void puf_init(Env* env, Dict* kwargs) {
     env->goal_radius = 0.0f;
     env->goal_speed = 100.0f;
     env->goal_stop = 0;
+    env->continuous_route = 0;
     env->wosac_on = 0;
     env->wosac_fill = 0;
     env->wosac_rolls = 0;
@@ -2849,6 +2993,10 @@ void puf_init(Env* env, Dict* kwargs) {
     DictItem* gstop = dict_find(kwargs, "goal_stop");
     if (gstop && gstop->value != 0.0) {
         env->goal_stop = 1;
+    }
+    DictItem* continuous = dict_find(kwargs, "continuous_route");
+    if (continuous && continuous->value != 0.0) {
+        env->continuous_route = 1;
     }
     DictItem* wdir = dict_find(kwargs, "wosac_dir");
     if (wdir && wdir->str && wdir->str[0]
@@ -2926,4 +3074,3 @@ void puf_log(Log* log, Dict* out) {
 
 // Window, camera, and HUD.
 #include "render.h"
-

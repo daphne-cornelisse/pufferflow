@@ -37,9 +37,12 @@ class RingRoadSimulationTest(unittest.TestCase):
 
     def test_output_shape_and_units(self):
         self.assertEqual(self.result.speed_mps.shape, (8, 64))
-        self.assertEqual(self.result.trajectory_position_m.shape, (64, 20))
-        self.assertEqual(self.result.trajectory_speed_mps.shape, (64, 20))
+        self.assertEqual(self.result.trajectory_position_m.shape, (641, 20))
+        self.assertEqual(self.result.trajectory_speed_mps.shape, (641, 20))
         np.testing.assert_allclose(self.result.time_s, np.arange(64.0))
+        np.testing.assert_allclose(
+            self.result.trajectory_time_s, np.arange(641, dtype=float) * 0.1
+        )
         np.testing.assert_allclose(
             self.result.position_m, np.arange(8, dtype=float) * 50.0
         )

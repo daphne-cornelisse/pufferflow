@@ -32,11 +32,12 @@ from pathlib import Path
 from typing import Any
 
 # One step is 0.1 s. DRIVE_LOG_MAX is the longest log load_map_binary
-# accepts, matching constants.h. A Waymo Open Motion segment is 91 states.
+# accepts, matching constants.h. A Waymo Open Motion segment is 91 states;
+# the longest synthetic ring-road log is t = 0..150 s inclusive.
 SAMPLE_HZ = 10
 WAYMO_TRAJECTORY_STATES = 91
 MIN_TRAJECTORY_STATES = 2
-DRIVE_LOG_MAX = 90 * SAMPLE_HZ + 1
+DRIVE_LOG_MAX = 150 * SAMPLE_HZ + 1
 # Export cap. DRIVE_AGENT_MAX is 256. load_map_binary accepts 512.
 MAX_OBJECTS = 256
 

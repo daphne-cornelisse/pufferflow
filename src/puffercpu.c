@@ -1714,8 +1714,13 @@ int main(int argc, char** argv) {
     } else
 #endif
     {
-    env.checkpoint_ok = have_net;
-    if (!have_net) {
+    int teacher_replay = env.control_mode == CONTROL_TEACHER_REPLAY;
+    env.checkpoint_ok = have_net || teacher_replay;
+    if (teacher_replay) {
+        env.checkpoint_error[0] = 0;
+        printf("teacher replay: policy actions and dynamics are disabled\n");
+        fflush(stdout);
+    } else if (!have_net) {
         if (!path) {
             snprintf(env.checkpoint_error, sizeof(env.checkpoint_error),
                 "Checkpoint cannot be loaded, showing random behavior");
@@ -1843,7 +1848,8 @@ int main(int argc, char** argv) {
     if (recording) {
         puf_forward_hard = 1;
     }
-    if (recording && path && !have_net) {
+    if (recording && path && !have_net
+            && env.control_mode != CONTROL_TEACHER_REPLAY) {
         fprintf(stderr, "record: checkpoint did not load (%s)\n", path);
         exit(1);
     }
@@ -1929,7 +1935,8 @@ int main(int argc, char** argv) {
                     actions[i * NUM_ATNS + 1] = 6;
                 }
             }
-            if (have_net && eval_fwd && hold == 0 && !eval_human) {
+            if (have_net && env.control_mode != CONTROL_TEACHER_REPLAY
+                    && eval_fwd && hold == 0 && !eval_human) {
 #ifdef PUF_NMMO3_NET
                 forward(net, observations, terminals, actions);
 #elif defined(PUF_ASTEROIDS_NET)
